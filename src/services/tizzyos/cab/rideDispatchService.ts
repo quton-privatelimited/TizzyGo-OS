@@ -13,8 +13,8 @@ import { RideBookingService } from "./rideBookingService";
 import { generateQRCodeDataURI } from "../../../utils/tizzyos/cab/qrGenerator";
 import { QRTokenService } from "../../../utils/tizzyos/cab/qrToken";
 import { generateTrackingId } from "../../../utils/tizzyos/cab/idGenerator";
-// ✅ Import User model for customer details
-import User from "../../../models/auth/User";
+// ✅ Use Quton Connect models for customer details
+import { getQutonConnectModels } from "../../../config/tizzygo/qutonConnectDatabase";
 
 // =====================================================
 // DISPATCH CONFIG
@@ -70,7 +70,6 @@ interface IBooking {
   currentBatch: number;
   searchCompleted: boolean;
   trackingId?: string;
-  qr?: { token: string; qrUrl: string };
   acceptedAt?: Date;
   [key: string]: any;
 }
@@ -407,6 +406,33 @@ export class RideDispatchService extends EventEmitter {
           // ✅ Collect notifications here, emit AFTER commit.
           const notifications: IDriverNotification[] = [];
 
+          // ✅ Fetch customer details once from Quton Connect DB
+          let customerDetails: any = null;
+
+          try {
+            const { User: QutonUser } = getQutonConnectModels();
+
+            customerDetails = await QutonUser.findById(booking.customerId)
+              .select("firstName lastName displayName profilePhoto")
+              .lean()
+              .exec();
+          } catch (err) {
+            console.error(
+              "[RideDispatch] Failed to fetch customer details:",
+              err,
+            );
+          }
+
+          const customerName =
+            [customerDetails?.firstName, customerDetails?.lastName]
+              .filter((part: any) => typeof part === "string" && part.trim())
+              .join(" ")
+              .trim() ||
+            customerDetails?.displayName?.trim() ||
+            "Customer";
+
+          const customerPhoto = customerDetails?.profilePhoto || undefined;
+
           for (const request of requests) {
             const driverStatus = await RideDriverStatus.findOne({
               userId: request.driverId,
@@ -418,22 +444,12 @@ export class RideDispatchService extends EventEmitter {
 
             const fare = booking.fare?.totalFare || 0;
 
-            let customerDetails: any = null;
-            try {
-              customerDetails = await User.findById(booking.customerId)
-                .select("name email image roles")
-                .lean()
-                .exec();
-            } catch (err) {
-              // Non-fatal
-            }
-
             const payload = {
               requestId: request._id.toString(),
               customer: {
                 customerId: booking.customerId.toString(),
-                name: customerDetails?.name || "Customer",
-                profilePicture: customerDetails?.image || undefined,
+                name: customerName,
+                profilePicture: customerPhoto,
               },
               booking: {
                 bookingId: booking.bookingId,
@@ -512,9 +528,7 @@ export class RideDispatchService extends EventEmitter {
               bookingId: booking.bookingId,
               batchNumber: currentBatch + 1,
               driversFound: availableDrivers.length,
-              driverIds: availableDrivers.map((d: any) =>
-                d.userId.toString(),
-              ),
+              driverIds: availableDrivers.map((d: any) => d.userId.toString()),
               message: `Sent requests to ${availableDrivers.length} drivers`,
               waitingForResponse: true,
               timeoutSeconds: DISPATCH_CONFIG.DRIVER_RESPONSE_TIMEOUT / 1000,
@@ -682,9 +696,11 @@ export class RideDispatchService extends EventEmitter {
             const fare = booking.fare?.totalFare || 0;
             const isRetry = this.isRetryMode.get(bookingId) || false;
 
+            // ✅ Fetch customer details from Quton Connect DB
             let customerDetails: any = null;
             try {
-              customerDetails = await User.findById(booking.customerId)
+              const { User: QutonUser } = getQutonConnectModels();
+              customerDetails = await QutonUser.findById(booking.customerId)
                 .select("name email image roles")
                 .lean()
                 .exec();

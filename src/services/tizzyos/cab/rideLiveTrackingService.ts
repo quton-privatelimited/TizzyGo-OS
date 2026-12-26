@@ -56,7 +56,6 @@ export interface TrackingCustomer {
 
 export interface RideLiveTrackingData {
   bookingId: string;
-  trackingId?: string;
   quoteId?: string;
   rideCode: string;
   status: string;
@@ -100,7 +99,6 @@ export interface RideLiveTrackingResponse {
 
 export interface GetRideTrackingOptions {
   bookingId: string;
-  trackingId: string;
   quoteId: string;
   userId: string;
   includeCachedLocation?: boolean;
@@ -137,7 +135,6 @@ export const getRideLiveTracking = async (
 ): Promise<RideLiveTrackingResponse> => {
   const {
     bookingId,
-    trackingId,
     quoteId,
     userId,
     includeCachedLocation = false,
@@ -151,10 +148,6 @@ export const getRideLiveTracking = async (
     throw new Error("BOOKING_ID_REQUIRED");
   }
 
-  if (!trackingId || trackingId.trim() === "") {
-    throw new Error("TRACKING_ID_REQUIRED");
-  }
-
   if (!quoteId || quoteId.trim() === "") {
     throw new Error("QUOTE_ID_REQUIRED");
   }
@@ -164,7 +157,6 @@ export const getRideLiveTracking = async (
   // ============================================================
   const booking = await RideBooking.findOne({
     bookingId: bookingId,
-    trackingId: trackingId,
     quoteId: quoteId,
   }).lean();
 
@@ -324,6 +316,15 @@ export const getRideLiveTracking = async (
     driver,
     customer,
   };
-
+  console.log(
+    "RideLiveTrackingService loaded successfully.",
+    {
+      bookingId: response.bookingId,
+      trackingId: response.trackingId,
+      quoteId: response.quoteId,
+      rideCode: response.rideCode,
+      status: response.status,
+    },
+  );
   return response;
 };

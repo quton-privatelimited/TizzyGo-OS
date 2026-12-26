@@ -1,35 +1,31 @@
 import crypto from "crypto";
-import bcrypt from "bcryptjs";
 import mongoose from "mongoose";
 import twilio from "twilio";
 import { parsePhoneNumberFromString } from "libphonenumber-js";
 
-import {
-  APP_ROLES,
-  type AppName,
-  type AppRole,
-} from "../../../models/auth/user.schema";
-
+import { type AppName, type AppRole } from "../../../models/auth/user.schema";
 import { getQutonConnectModels } from "../../../config/tizzygo/qutonConnectDatabase";
+import {
+  generateAccessToken,
+  type UserRole,
+} from "../../../config/tizzygo/jwt";
+import {
+  generateUniqueUsername,
+  generateConnectAddress,
+} from "../../../config/tizzygo/usernameGenerator";
+import {
+  bucket,
+  deleteFirebaseFile,
+  extractPathFromPublicUrl,
+} from "../../../config/tizzygo/firebase";
 
-import { generateAccessToken, type UserRole } from "../../../config/tizzygo/jwt";
+// This service manages only TIZZYGO membership.
+// The underlying User record is shared with TIZZYOS.
+const APP = "TIZZYGO" as const;
+const APP_ROLE: AppRole = "USER";
 
-interface SignupInput {
-  firstName: string;
-  lastName?: string;
-  username: string;
-  password: string;
-  confirmPassword: string;
+interface SendOtpInput {
   phone: string;
-  termsAccepted: boolean;
-  deviceName?: string;
-  ipAddress?: string;
-  userAgent?: string;
-}
-
-interface LoginInput {
-  login: string;
-  password: string;
   deviceName?: string;
   ipAddress?: string;
   userAgent?: string;
@@ -51,48 +47,176 @@ interface SessionTokens {
   sessionToken: string;
 }
 
-/** Application-level OTP lifetime (Twilio Verify window is longer). */
-const OTP_EXPIRY_MS = 4 * 60 * 1000; // 4 minutes
+interface AddPhoneInput {
+  phone: string;
+}
+
+interface UpdateProfileInput {
+  firstName?: string;
+  lastName?: string;
+  displayName?: string;
+  username?: string;
+  connectAddress?: string;
+  dateOfBirth?: string | Date;
+  gender?: string | null;
+  bio?: string;
+  recoveryConnect?: string;
+  preferences?: {
+    theme?: string;
+    color?: string | null;
+    language?: string;
+  };
+}
+
+interface ConfirmProfilePhotoInput {
+  filePath: string;
+}
+
+const OTP_EXPIRY_MS = 4 * 60 * 1000;
 const OTP_EXPIRY_SECONDS = 240;
 const MAX_OTP_ATTEMPTS = 5;
-const MAX_RESENDS = 4; // original send + 4 resends = 5 total SMS
-const RESEND_COOLDOWN_MS = 4 * 60 * 1000; // 4 minutes (matches OTP expiry)
-const PASSWORD_RESET_TOKEN_EXPIRY_MS = 15 * 60 * 1000; // 15 minutes
-const BCRYPT_ROUNDS = 12;
+const MAX_RESENDS = 4;
+const RESEND_COOLDOWN_MS = 60 * 1000;
+const SESSION_EXPIRY_MS = 30 * 24 * 60 * 60 * 1000;
 
-/** Default app assigned to every new account. */
-const DEFAULT_APP: AppName = "TIZZYGO";
-const DEFAULT_APP_ROLES: AppRole[] = ["USER"];
+const PROFILE_PHOTO_PREFIX = "TizzyGo-OS/Profiles";
 
-/**
- * Always obtain authentication models from the Quton Connect connection.
- * Never register authentication models on Mongoose's default connection.
- */
 function getAuthModels() {
   return getQutonConnectModels();
 }
 
-function normalizeUsername(username: string): string {
-  return username.trim().toLowerCase();
+// ---------------------------------------------------------------------------
+// DEVELOPMENT-ONLY OTP BYPASS
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns true only when ALL of the following hold:
+ *  - NODE_ENV !== "production"
+ *  - ENABLE_LOCAL_TEST_OTP_BYPASS === "true"
+ *  - DEV_TEST_USER_ID is a valid non-empty string
+ *
+ * Does NOT check the user yet. Use isBypassCandidateUser for that.
+ */
+function isBypassFeatureEnabled(): boolean {
+  if (process.env.NODE_ENV === "production") {
+    return false;
+  }
+
+  if (process.env.ENABLE_LOCAL_TEST_OTP_BYPASS !== "true") {
+    return false;
+  }
+
+  const testUserId = process.env.DEV_TEST_USER_ID;
+
+  if (typeof testUserId !== "string" || !testUserId.trim()) {
+    return false;
+  }
+
+  return mongoose.Types.ObjectId.isValid(testUserId.trim());
 }
 
-function generateConnectAddress(username: string): string {
-  return `${username}@quton.com`;
+/**
+ * Checks whether the given user is the configured DEV_TEST_USER_ID AND
+ * has valid TIZZYGO membership with the USER role, and is allowed to login.
+ *
+ * Does NOT check the phone number. Phone matching is done by the caller.
+ */
+function isBypassCandidateUser(user: {
+  _id: mongoose.Types.ObjectId;
+  status: string;
+  apps?: unknown;
+}): boolean {
+  if (!isBypassFeatureEnabled()) {
+    return false;
+  }
+
+  const testUserId = (process.env.DEV_TEST_USER_ID as string).trim();
+
+  if (user._id.toString() !== testUserId) {
+    return false;
+  }
+
+  if (user.status === "suspended" || user.status === "disabled") {
+    return false;
+  }
+
+  if (user.status !== "active" && user.status !== "pending") {
+    return false;
+  }
+
+  // TIZZYGO membership must exist with USER role.
+  const apps = serializeApps(user.apps);
+
+  const tizzygo = apps.find((entry) => entry.app === APP);
+
+  if (!tizzygo || !tizzygo.roles.includes(APP_ROLE)) {
+    return false;
+  }
+
+  return true;
 }
+
+/**
+ * Full bypass eligibility check including the phone number.
+ *
+ * Returns { eligible: true } only when:
+ *  - Bypass feature is enabled
+ *  - User exists and _id === DEV_TEST_USER_ID
+ *  - User has a phone assigned
+ *  - Normalized incoming phone === user.phone
+ *  - User is login-eligible and has TIZZYGO USER membership
+ *
+ * Otherwise returns { eligible: false, reason } so the caller can:
+ *  - fall back to normal OTP for non-test users, OR
+ *  - surface a clear configuration error for the test user.
+ */
+function checkBypassEligibility(
+  user: {
+    _id: mongoose.Types.ObjectId;
+    status: string;
+    phone?: string;
+    apps?: unknown;
+  } | null,
+  normalizedPhone: string,
+): { eligible: boolean; reason?: string } {
+  if (!isBypassFeatureEnabled()) {
+    return { eligible: false };
+  }
+
+  if (!user) {
+    return { eligible: false };
+  }
+
+  if (!isBypassCandidateUser(user)) {
+    return { eligible: false };
+  }
+
+  if (!user.phone) {
+    return {
+      eligible: false,
+      reason:
+        "DEV_TEST_USER_ID is configured but the test account has no phone number assigned. " +
+        "Assign a dedicated development phone number to the test account before using the OTP bypass.",
+    };
+  }
+
+  if (user.phone !== normalizedPhone) {
+    // Incoming phone is not the test user's phone -> not eligible.
+    return { eligible: false };
+  }
+
+  return { eligible: true };
+}
+
+// ---------------------------------------------------------------------------
+// GENERAL HELPERS
+// ---------------------------------------------------------------------------
 
 function hashSessionToken(token: string): string {
   return crypto.createHash("sha256").update(token).digest("hex");
 }
 
-function hashToken(token: string): string {
-  return crypto.createHash("sha256").update(token).digest("hex");
-}
-
 function generateSessionToken(): string {
-  return crypto.randomBytes(32).toString("hex");
-}
-
-function generateResetToken(): string {
   return crypto.randomBytes(32).toString("hex");
 }
 
@@ -114,14 +238,16 @@ function normalizePhone(phone: string): string {
 
 function maskPhone(phone: string): string {
   if (!phone || phone.length < 6) return "******";
+
   return `${phone.slice(0, 3)}******${phone.slice(-2)}`;
 }
 
 function getTwilioClient(): ReturnType<typeof twilio> {
   const sid = process.env.TWILIO_ACCOUNT_SID;
   const token = process.env.TWILIO_AUTH_TOKEN;
+  const serviceSid = process.env.TWILIO_VERIFY_SERVICE_SID;
 
-  if (!sid || !token || !process.env.TWILIO_VERIFY_SERVICE_SID) {
+  if (!sid || !token || !serviceSid) {
     throw new Error("Twilio Verify environment variables are not configured");
   }
 
@@ -138,11 +264,8 @@ function getVerifyServiceSid(): string {
   return sid;
 }
 
-/**
- * Unknown or missing global roles never receive elevated permissions.
- */
 function getUserRole(role: unknown): UserRole {
-  const allowedRoles: readonly UserRole[] = [
+  const allowed: readonly UserRole[] = [
     "super_admin",
     "admin",
     "team",
@@ -150,60 +273,81 @@ function getUserRole(role: unknown): UserRole {
     "user",
   ];
 
-  if (typeof role === "string" && allowedRoles.includes(role as UserRole)) {
-    return role as UserRole;
-  }
-
-  return "user";
-}
-
-function isValidAppRole(app: AppName, role: string): role is AppRole {
-  if (app === "TIZZYGO") {
-    return (APP_ROLES.TIZZYGO as readonly string[]).includes(role);
-  }
-
-  if (app === "TIZZYOS") {
-    return (APP_ROLES.TIZZYOS as readonly string[]).includes(role);
-  }
-
-  return false;
+  return typeof role === "string" && allowed.includes(role as UserRole)
+    ? (role as UserRole)
+    : "user";
 }
 
 function serializeApps(apps: unknown): SerializedApp[] {
-  if (!Array.isArray(apps)) {
-    return [];
-  }
+  if (!Array.isArray(apps)) return [];
 
-  const entries = apps as Array<{ app?: unknown; roles?: unknown }>;
-
-  return entries.map((entry) => ({
-    app: entry.app as AppName,
-    roles: Array.isArray(entry.roles) ? ([...entry.roles] as AppRole[]) : [],
-  }));
+  return (apps as Array<{ app?: unknown; roles?: unknown }>)
+    .filter(
+      (entry) =>
+        typeof entry.app === "string" &&
+        ["TIZZYGO", "TIZZYOS", "LINKEDROP"].includes(entry.app),
+    )
+    .map((entry) => ({
+      app: entry.app as AppName,
+      roles: Array.isArray(entry.roles)
+        ? ([...entry.roles] as AppRole[])
+        : [],
+    }));
 }
 
 /**
- * Ensure the default app entry exists in the apps array.
- * - If the user already has the default app, keep it untouched.
- * - If the user has any app entry (or none), append the default app once.
- * Used at signup (always adds) and login (only if missing).
+ * Adds TIZZYGO membership without changing other app memberships.
  */
-function ensureDefaultApp(apps: unknown): SerializedApp[] {
+function associateWithTizzygo(apps: unknown): SerializedApp[] {
   const current = serializeApps(apps);
-  const hasDefaultApp = current.some((entry) => entry.app === DEFAULT_APP);
+  const existing = current.find((entry) => entry.app === APP);
 
-  if (hasDefaultApp) {
+  if (!existing) {
+    current.push({
+      app: APP,
+      roles: [APP_ROLE],
+    });
+
     return current;
   }
 
-  return [
-    ...current,
-    {
-      app: DEFAULT_APP,
-      roles: [...DEFAULT_APP_ROLES],
-    },
-  ];
+  // TIZZYGO supports only USER.
+  // Do not modify memberships belonging to other apps.
+  existing.roles = [APP_ROLE];
+
+  return current;
 }
+
+function assertUserCanLogin(user: { status: string }): void {
+  if (user.status === "suspended" || user.status === "disabled") {
+    throw new Error("Account is suspended or disabled");
+  }
+
+  if (user.status !== "active" && user.status !== "pending") {
+    throw new Error("Account is not active. Please contact support.");
+  }
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: number }).code === 11000
+  );
+}
+
+function getProfilePhotoPrefix(userId: string): string {
+  return `${PROFILE_PHOTO_PREFIX}/${userId}/`;
+}
+
+function createRandomProfileName(prefix: string): string {
+  return `${prefix}${crypto.randomBytes(4).toString("hex")}`;
+}
+
+// ---------------------------------------------------------------------------
+// SESSION MANAGEMENT
+// ---------------------------------------------------------------------------
 
 async function createSessionForUser(
   userId: mongoose.Types.ObjectId,
@@ -221,18 +365,20 @@ async function createSessionForUser(
     deviceName: meta.deviceName,
     ipAddress: meta.ipAddress,
     userAgent: meta.userAgent,
-    expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+    expiresAt: new Date(Date.now() + SESSION_EXPIRY_MS),
     lastUsedAt: new Date(),
   });
 
-  return { accessToken, sessionToken };
+  return {
+    accessToken,
+    sessionToken,
+  };
 }
 
-/**
- * Send (or re-send) an SMS OTP via Twilio Verify.
- * Twilio manages the actual code and rate limits.
- * Returns true on success, throws a safe error on failure.
- */
+// ---------------------------------------------------------------------------
+// TWILIO OTP
+// ---------------------------------------------------------------------------
+
 async function sendTwilioVerification(phone: string): Promise<void> {
   try {
     await getTwilioClient()
@@ -254,16 +400,13 @@ async function sendTwilioVerification(phone: string): Promise<void> {
           : undefined,
       phone: maskPhone(phone),
     });
+
     throw new Error(
       "Could not send OTP. Please try again later or contact support.",
     );
   }
 }
 
-/**
- * Check an OTP with Twilio Verify.
- * Returns true only when status === "approved".
- */
 async function checkTwilioVerification(
   phone: string,
   code: string,
@@ -278,8 +421,6 @@ async function checkTwilioVerification(
 
     return result.status === "approved";
   } catch (error: unknown) {
-    // Twilio returns 404 / specific codes for expired / max attempts etc.
-    // Treat all failures as invalid/expired for the client.
     console.error("[TWILIO VERIFY CHECK ERROR]", {
       message: error instanceof Error ? error.message : String(error),
       code:
@@ -288,104 +429,153 @@ async function checkTwilioVerification(
           : undefined,
       phone: maskPhone(phone),
     });
+
     return false;
   }
 }
 
 // ---------------------------------------------------------------------------
-// SIGNUP (preserved behaviour + default app)
+// USER SERIALIZATION
 // ---------------------------------------------------------------------------
 
-/**
- * SIGNUP STEP 1
- * Store temporary signup data and send the Twilio verification SMS.
- */
-export async function createUser(input: SignupInput) {
+function serializeUser(user: {
+  _id: mongoose.Types.ObjectId;
+  firstName: string;
+  lastName?: string;
+  username: string;
+  connectAddress: string;
+  displayName?: string;
+  profilePhoto?: string;
+  phone?: string;
+  phoneVerified: boolean;
+  status: string;
+  connectVerified: boolean;
+  role: unknown;
+  apps?: unknown;
+}) {
+  return {
+    id: user._id.toString(),
+    firstName: user.firstName,
+    lastName: user.lastName,
+    username: user.username,
+    connectAddress: user.connectAddress,
+    displayName: user.displayName ?? user.firstName,
+    profilePhoto: user.profilePhoto ?? null,
+    phone: user.phone,
+    phoneVerified: user.phoneVerified,
+    status: user.status,
+    connectVerified: user.connectVerified,
+    role: getUserRole(user.role),
+    apps: serializeApps(user.apps),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// PHONE OTP — STEP 1: SEND OTP
+// Signup and login use the same flow.
+// ---------------------------------------------------------------------------
+
+export async function sendPhoneOtp(input: SendOtpInput) {
   const { User, VerificationCode } = getAuthModels();
 
-  const firstName =
-    typeof input.firstName === "string" ? input.firstName.trim() : "";
-
-  const lastName =
-    typeof input.lastName === "string" ? input.lastName.trim() : undefined;
-
-  const username =
-    typeof input.username === "string" ? normalizeUsername(input.username) : "";
-
-  if (!firstName) {
-    throw new Error("First name is required");
-  }
-
-  if (!/^[a-z0-9._-]{3,50}$/.test(username)) {
-    throw new Error(
-      "Username must be 3-50 characters and use only letters, numbers, dots, underscores or hyphens",
-    );
-  }
-
-  if (typeof input.password !== "string" || input.password.length < 8) {
-    throw new Error("Password must be at least 8 characters");
-  }
-
-  if (input.password !== input.confirmPassword) {
-    throw new Error("Passwords do not match");
-  }
-
-  if (input.termsAccepted !== true) {
-    throw new Error("Terms must be accepted");
-  }
-
   const phone = normalizePhone(input.phone);
-  const connectAddress = generateConnectAddress(username);
 
-  const [existingUser, existingPhone, existingSignup] = await Promise.all([
-    User.findOne({
-      $or: [{ username }, { connectAddress }],
-    }).lean(),
+  // Same phone always resolves to the same shared account.
+  const existingUser = await User.findOne({ phone }).lean();
+console.log("[DEV OTP BYPASS DEBUG]", {
+  nodeEnv: process.env.NODE_ENV,
+  featureEnabled:
+    process.env.ENABLE_LOCAL_TEST_OTP_BYPASS === "true",
+  configuredUserId: process.env.DEV_TEST_USER_ID,
+  incomingPhone: phone,
+  userFound: Boolean(existingUser),
+  foundUserId: existingUser?._id?.toString(),
+  storedPhone: existingUser?.phone,
+  userStatus: existingUser?.status,
+  apps: existingUser?.apps,
+  bypassCandidate: existingUser
+    ? isBypassCandidateUser(existingUser as any)
+    : false,
+});
+  if (existingUser) {
+    assertUserCanLogin(existingUser);
+  }
 
-    User.findOne({ phone }).lean(),
+  // --- DEVELOPMENT-ONLY OTP BYPASS ---------------------------------------
+  // Only applies when the incoming phone belongs to the exact configured
+  // DEV_TEST_USER_ID account. Production always falls through.
+  if (isBypassFeatureEnabled()) {
+    const eligibility = checkBypassEligibility(
+      existingUser as
+        | {
+            _id: mongoose.Types.ObjectId;
+            status: string;
+            phone?: string;
+            apps?: unknown;
+          }
+        | null,
+      phone,
+    );
 
-    VerificationCode.findOne({
+    if (eligibility.eligible) {
+      // Still create a VerificationCode so the existing two-step flow and
+      // verificationId contract are preserved. Twilio is NOT called.
+      const verification = await VerificationCode.create({
+        destination: phone,
+        purpose: "phone_verification",
+        expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
+        attempts: 0,
+        resendCount: 0,
+        lastResentAt: new Date(),
+        signupData: {
+          app: APP,
+          deviceName: input.deviceName,
+          ipAddress: input.ipAddress,
+          userAgent: input.userAgent,
+          devOtpBypass: true,
+        },
+      });
+
+      return {
+        verificationRequired: true,
+        otpBypassed: true,
+        verificationId: verification._id.toString(),
+        phone: maskPhone(phone),
+        expiresInSeconds: OTP_EXPIRY_SECONDS,
+        resendAfterSeconds: RESEND_COOLDOWN_MS / 1000,
+        message:
+          "Development OTP bypass active for configured test account. Continue to verify step with any 6-digit code.",
+      };
+    }
+
+    // If the configured test user is the one found but eligibility failed
+    // for a config reason (no phone assigned), surface a clear error instead
+    // of silently sending a real OTP. This prevents confusion.
+    if (eligibility.reason && existingUser) {
+      const testUserId = (process.env.DEV_TEST_USER_ID as string).trim();
+      if (existingUser._id.toString() === testUserId) {
+        throw new Error(eligibility.reason);
+      }
+    }
+  }
+  // --- END DEVELOPMENT-ONLY OTP BYPASS -----------------------------------
+
+  // Invalidate previous pending signup/login OTPs for this phone.
+  await VerificationCode.updateMany(
+    {
       purpose: "phone_verification",
       destination: phone,
-      expiresAt: { $gt: new Date() },
+      signupData: { $exists: true },
       verifiedAt: { $exists: false },
       consumedAt: { $exists: false },
-    }).lean(),
-  ]);
-
-  if (existingUser) {
-    throw new Error("Username or Connect address already exists");
-  }
-
-  if (existingPhone) {
-    throw new Error("This phone number is already registered");
-  }
-
-  if (existingSignup) {
-    throw new Error(
-      "A signup verification is already pending for this phone number. Please try again later.",
-    );
-  }
-
-  const existingUsernameSignup = await VerificationCode.findOne({
-    purpose: "phone_verification",
-    expiresAt: { $gt: new Date() },
-    verifiedAt: { $exists: false },
-    consumedAt: { $exists: false },
-    $or: [
-      { "signupData.username": username },
-      { "signupData.connectAddress": connectAddress },
-    ],
-  }).lean();
-
-  if (existingUsernameSignup) {
-    throw new Error(
-      "A signup verification is already pending for this username",
-    );
-  }
-
-  const passwordHash = await bcrypt.hash(input.password, BCRYPT_ROUNDS);
-  const termsAcceptedAt = new Date();
+      expiresAt: { $gt: new Date() },
+    },
+    {
+      $set: {
+        consumedAt: new Date(),
+      },
+    },
+  );
 
   const verification = await VerificationCode.create({
     destination: phone,
@@ -393,14 +583,9 @@ export async function createUser(input: SignupInput) {
     expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
     attempts: 0,
     resendCount: 0,
+    lastResentAt: new Date(),
     signupData: {
-      firstName,
-      lastName,
-      username,
-      connectAddress,
-      passwordHash,
-      termsAccepted: true,
-      termsAcceptedAt,
+      app: APP,
       deviceName: input.deviceName,
       ipAddress: input.ipAddress,
       userAgent: input.userAgent,
@@ -415,26 +600,32 @@ export async function createUser(input: SignupInput) {
       verificationId: verification._id.toString(),
       phone: maskPhone(phone),
       expiresInSeconds: OTP_EXPIRY_SECONDS,
-      message:
-        "OTP sent successfully. Verify your phone to create your account.",
+      resendAfterSeconds: RESEND_COOLDOWN_MS / 1000,
+      message: "OTP sent successfully.",
     };
-  } catch (error: unknown) {
-    await VerificationCode.deleteOne({ _id: verification._id });
+  } catch (error) {
+    await VerificationCode.deleteOne({
+      _id: verification._id,
+    });
+
     throw error;
   }
 }
 
-/**
- * SIGNUP STEP 2
- * Verify the OTP and create the permanent Quton Connect account.
- * Adds the default TIZZYGO app + role automatically.
- */
-export async function verifyPhoneSignup(verificationId: string, code: string) {
-  const { User, UserCredentials, UserSession, VerificationCode } =
-    getAuthModels();
+// ---------------------------------------------------------------------------
+// PHONE OTP — STEP 2: VERIFY OTP
+// Existing account = login.
+// New phone number = create one shared account.
+// ---------------------------------------------------------------------------
+
+export async function verifyPhoneOtp(
+  verificationId: string,
+  code: string,
+) {
+  const { User, UserSession, VerificationCode } = getAuthModels();
 
   if (!mongoose.Types.ObjectId.isValid(verificationId)) {
-    throw new Error("Invalid or expired signup verification");
+    throw new Error("Invalid or expired verification");
   }
 
   if (typeof code !== "string" || !/^\d{6}$/.test(code)) {
@@ -444,469 +635,396 @@ export async function verifyPhoneSignup(verificationId: string, code: string) {
   const verification = await VerificationCode.findOne({
     _id: verificationId,
     purpose: "phone_verification",
+    signupData: { $exists: true },
     verifiedAt: { $exists: false },
     consumedAt: { $exists: false },
     expiresAt: { $gt: new Date() },
   });
 
   if (!verification || !verification.signupData) {
-    throw new Error("Signup verification expired. Please sign up again.");
+    throw new Error("Verification expired. Please request a new OTP.");
   }
 
   if (verification.attempts >= MAX_OTP_ATTEMPTS) {
-    throw new Error("Too many verification attempts. Please sign up again.");
+    throw new Error(
+      "Too many verification attempts. Please request a new OTP.",
+    );
   }
 
-  // Increment attempts atomically before calling Twilio
+  // Increment attempts before contacting Twilio.
   verification.attempts += 1;
   await verification.save();
 
-  const approved = await checkTwilioVerification(
-    verification.destination,
-    code,
-  );
+  // --- DEVELOPMENT-ONLY OTP BYPASS ---------------------------------------
+  // Re-check all conditions independently. Never trust the frontend.
+  // Only skip Twilio when the verification was created for the bypass AND
+  // the user still resolves to DEV_TEST_USER_ID with valid membership.
+  let bypassApproved = false;
+
+  if (isBypassFeatureEnabled()) {
+    const bypassUser = await User.findOne({
+      phone: verification.destination,
+    }).lean();
+
+    const eligibility = checkBypassEligibility(
+      bypassUser as
+        | {
+            _id: mongoose.Types.ObjectId;
+            status: string;
+            phone?: string;
+            apps?: unknown;
+          }
+        | null,
+      verification.destination,
+    );
+
+    // Also require that this verification record was created in bypass mode
+    // (so a real OTP record for some other user cannot be hijacked).
+    if (
+      eligibility.eligible &&
+      (verification.signupData as { devOtpBypass?: boolean }).devOtpBypass ===
+        true
+    ) {
+      bypassApproved = true;
+    }
+  }
+  // --- END DEVELOPMENT-ONLY OTP BYPASS -----------------------------------
+
+  let approved = bypassApproved;
+
+  if (!approved) {
+    approved = await checkTwilioVerification(
+      verification.destination,
+      code,
+    );
+  }
 
   if (!approved) {
     throw new Error("Invalid or expired OTP");
   }
 
-  const signup = verification.signupData;
-
-  const [existingUser, existingPhone] = await Promise.all([
-    User.findOne({
-      $or: [
-        { username: signup.username },
-        { connectAddress: signup.connectAddress },
-      ],
-    }).lean(),
-
-    User.findOne({ phone: verification.destination }).lean(),
-  ]);
-
-  if (existingUser || existingPhone) {
-    await VerificationCode.deleteOne({ _id: verification._id });
-    throw new Error(
-      "Username, Connect address, or phone is already registered",
-    );
-  }
-
-  const createdUser = new User({
-    firstName: signup.firstName,
-    lastName: signup.lastName,
-    username: signup.username,
-    connectAddress: signup.connectAddress,
-    phone: verification.destination,
-    phoneVerified: true,
-    phoneVerifiedAt: new Date(),
-    role: "user",
-    status: "pending",
-    connectVerified: false,
-    recoveryConnectVerified: false,
-    termsAccepted: signup.termsAccepted,
-    termsAcceptedAt: signup.termsAcceptedAt,
-    // Default app is assigned at signup
-    apps: ensureDefaultApp([]),
-  });
-
-  try {
-    await createdUser.save();
-
-    await UserCredentials.create({
-      userId: createdUser._id,
-      passwordHash: signup.passwordHash,
-      passwordChangedAt: new Date(),
-      failedLoginAttempts: 0,
-    });
-
-    const role = getUserRole(createdUser.role);
-
-    const tokens = await createSessionForUser(createdUser._id, role, {
-      deviceName: signup.deviceName,
-      ipAddress: signup.ipAddress,
-      userAgent: signup.userAgent,
-    });
-
-    // Mark verification as consumed so it cannot be reused
-    verification.verifiedAt = new Date();
-    verification.consumedAt = new Date();
-    await verification.save();
-
-    return {
-      message:
-        "Phone verified. Your account is created and is pending admin approval.",
-      verificationRequired: false,
-      accessToken: tokens.accessToken,
-      sessionToken: tokens.sessionToken,
-      user: {
-        id: createdUser._id.toString(),
-        firstName: createdUser.firstName,
-        lastName: createdUser.lastName,
-        username: createdUser.username,
-        connectAddress: createdUser.connectAddress,
-        phone: createdUser.phone,
-        phoneVerified: createdUser.phoneVerified,
-        connectVerified: createdUser.connectVerified,
-        role,
-        status: createdUser.status,
-        apps: serializeApps(createdUser.apps),
-      },
-    };
-  } catch (error) {
-    if (createdUser?._id) {
-      await Promise.allSettled([
-        UserSession.deleteMany({ userId: createdUser._id }),
-        UserCredentials.deleteOne({ userId: createdUser._id }),
-        User.deleteOne({ _id: createdUser._id }),
-      ]);
-    }
-
-    await VerificationCode.deleteOne({ _id: verification._id });
-    throw error;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// LOGIN – STEP 1: Password validation + OTP initiation
-// ---------------------------------------------------------------------------
-
-/**
- * LOGIN STEP 1
- * Validate credentials, then send a login OTP.
- * Both `pending` and `active` accounts may log in.
- * Does NOT issue tokens.
- */
-export async function loginUser(input: LoginInput) {
-  const { User, UserCredentials, VerificationCode } = getAuthModels();
-
-  if (
-    typeof input.login !== "string" ||
-    typeof input.password !== "string" ||
-    !input.login.trim() ||
-    !input.password
-  ) {
-    throw new Error("Login and password are required");
-  }
-
-  const login = input.login.trim().toLowerCase();
-
-  const user = await User.findOne({
-    $or: [{ username: login }, { connectAddress: login }],
-  });
-
-  if (!user) {
-    throw new Error("Invalid login credentials");
-  }
-
-  if (user.status === "suspended" || user.status === "disabled") {
-    throw new Error("Account is suspended or disabled");
-  }
-
-  // Only `pending` and `active` accounts may log in.
-  if (user.status !== "active" && user.status !== "pending") {
-    throw new Error("Account is not active. Please contact support.");
-  }
-
-  if (!user.phoneVerified) {
-    throw new Error("Phone number is not verified");
-  }
-
-  if (!user.phone) {
-    throw new Error("No phone number is registered on this account");
-  }
-
-  const credentials = await UserCredentials.findOne({
-    userId: user._id,
-  });
-
-  if (!credentials) {
-    throw new Error("Account credentials not found");
-  }
-
-  if (
-    credentials.lockedUntil &&
-    credentials.lockedUntil.getTime() > Date.now()
-  ) {
-    throw new Error("Account temporarily locked");
-  }
-
-  const passwordValid = await bcrypt.compare(
-    input.password,
-    credentials.passwordHash,
-  );
-
-  if (!passwordValid) {
-    credentials.failedLoginAttempts += 1;
-
-    if (credentials.failedLoginAttempts >= 5) {
-      credentials.lockedUntil = new Date(Date.now() + 15 * 60 * 1000);
-    }
-
-    await credentials.save();
-    throw new Error("Invalid login credentials");
-  }
-
-  // Password is valid – reset lockout counters
-  credentials.failedLoginAttempts = 0;
-  credentials.lockedUntil = undefined;
-  await credentials.save();
-
-  // Invalidate any previous active login_verification records for this user
-  await VerificationCode.updateMany(
+  // Atomically claim this verification.
+  // This prevents the same verification ID from creating multiple sessions
+  // through concurrent requests.
+  const claimedVerification = await VerificationCode.findOneAndUpdate(
     {
-      purpose: "login_verification",
-      userId: user._id,
+      _id: verification._id,
+      purpose: "phone_verification",
       verifiedAt: { $exists: false },
       consumedAt: { $exists: false },
       expiresAt: { $gt: new Date() },
     },
     {
-      $set: { consumedAt: new Date() },
+      $set: {
+        verifiedAt: new Date(),
+        consumedAt: new Date(),
+      },
+    },
+    {
+      new: true,
     },
   );
 
-  const verification = await VerificationCode.create({
-    userId: user._id,
-    destination: user.phone,
-    purpose: "login_verification",
-    expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
-    attempts: 0,
-    resendCount: 0,
-  });
-
-  try {
-    await sendTwilioVerification(user.phone);
-
-    return {
-      verificationRequired: true,
-      verificationId: verification._id.toString(),
-      phone: maskPhone(user.phone),
-      expiresInSeconds: OTP_EXPIRY_SECONDS,
-      message:
-        "Password verified. An OTP has been sent to your registered phone number.",
-    };
-  } catch (error) {
-    await VerificationCode.deleteOne({ _id: verification._id });
-    throw error;
+  if (!claimedVerification) {
+    throw new Error("This OTP has already been used. Please request a new OTP.");
   }
+
+  const meta: SessionMetadata = {
+    deviceName: verification.signupData.deviceName,
+    ipAddress: verification.signupData.ipAddress,
+    userAgent: verification.signupData.userAgent,
+  };
+
+  const phone = verification.destination;
+
+  let user = await User.findOne({ phone });
+  let isNewUser = false;
+
+  if (user) {
+    // Existing account: preserve all profile and other app data.
+    assertUserCanLogin(user);
+
+    // In bypass mode, do NOT mark phoneVerified=true just to bypass OTP.
+    // Only the normal Twilio-approved path sets phoneVerified.
+    if (!bypassApproved) {
+      user.phoneVerified = true;
+      user.phoneVerifiedAt = user.phoneVerifiedAt ?? new Date();
+    }
+
+    // Add TIZZYGO membership without deleting TIZZYOS/LINKEDROP.
+    user.apps = associateWithTizzygo(user.apps);
+
+    await user.save();
+  } else {
+    // Generate a username with the TIZZYGO prefix.
+    const username = await generateUniqueUsername(User, APP);
+
+    user = new User({
+      firstName: createRandomProfileName("User"),
+      lastName: createRandomProfileName("Member"),
+      displayName: username.toLowerCase(),
+      username: username.toLowerCase(),
+      connectAddress: generateConnectAddress(username),
+
+      phone,
+      phoneVerified: true,
+      phoneVerifiedAt: new Date(),
+
+      role: "user",
+      status: "pending",
+
+      connectVerified: false,
+      recoveryConnectVerified: false,
+
+      // Terms must be accepted explicitly through the appropriate flow.
+      termsAccepted: false,
+
+      apps: [
+        {
+          app: APP,
+          roles: [APP_ROLE],
+        },
+      ],
+    });
+
+    try {
+      await user.save();
+      isNewUser = true;
+    } catch (error: unknown) {
+      if (!isDuplicateKeyError(error)) {
+        throw error;
+      }
+
+      // Another request may have created this phone account at the same time.
+      // Recover only when the phone account actually exists.
+      const existingUser = await User.findOne({ phone });
+
+      if (!existingUser) {
+        throw new Error(
+          "Account creation conflicted with another record. Please try again.",
+        );
+      }
+
+      assertUserCanLogin(existingUser);
+
+      existingUser.phoneVerified = true;
+      existingUser.phoneVerifiedAt =
+        existingUser.phoneVerifiedAt ?? new Date();
+
+      existingUser.apps = associateWithTizzygo(existingUser.apps);
+
+      await existingUser.save();
+
+      user = existingUser;
+      isNewUser = false;
+    }
+  }
+
+  // Each device gets its own independent session.
+  // Do not delete the shared user if session creation fails.
+  const tokens = await createSessionForUser(
+    user._id,
+    getUserRole(user.role),
+    meta,
+  );
+
+  return {
+    message: isNewUser
+      ? "Account created successfully."
+      : "Login successful.",
+    verificationRequired: false,
+    isNewUser,
+    accessToken: tokens.accessToken,
+    sessionToken: tokens.sessionToken,
+    user: serializeUser(user),
+  };
 }
 
 // ---------------------------------------------------------------------------
-// LOGIN – STEP 2: OTP verification + session creation
+// RESEND OTP
 // ---------------------------------------------------------------------------
 
-/**
- * LOGIN STEP 2
- * Verify the login OTP and issue access + session tokens.
- * Both `pending` and `active` accounts may complete login.
- * Also ensures the default TIZZYGO app is attached (once, never duplicated).
- */
-export async function verifyLoginOTP(
-  verificationId: string,
-  code: string,
-  metadata: SessionMetadata = {},
-) {
+export async function resendOTP(verificationId: string) {
   const { User, VerificationCode } = getAuthModels();
 
   if (!mongoose.Types.ObjectId.isValid(verificationId)) {
+    throw new Error("Invalid verification ID");
+  }
+
+  const verification = await VerificationCode.findById(verificationId);
+
+  if (!verification) {
     throw new Error("Invalid or expired verification");
   }
 
-  if (typeof code !== "string" || !/^\d{6}$/.test(code)) {
-    throw new Error("Enter the 6-digit OTP");
+  if (verification.purpose !== "phone_verification") {
+    throw new Error("Resend is not supported for this verification type");
   }
 
-  const verification = await VerificationCode.findOne({
-    _id: verificationId,
-    purpose: "login_verification",
-    verifiedAt: { $exists: false },
-    consumedAt: { $exists: false },
-    expiresAt: { $gt: new Date() },
-  });
-
-  if (!verification || !verification.userId) {
-    throw new Error("Invalid or expired verification");
+  if (verification.verifiedAt || verification.consumedAt) {
+    throw new Error("This verification has already been used");
   }
 
-  if (verification.attempts >= MAX_OTP_ATTEMPTS) {
-    throw new Error("Too many verification attempts. Please log in again.");
+  if (verification.expiresAt.getTime() <= Date.now()) {
+    throw new Error(
+      "Verification has expired. Please start the process again.",
+    );
   }
 
-  verification.attempts += 1;
+  if (
+    verification.lastResentAt &&
+    Date.now() - verification.lastResentAt.getTime() <
+      RESEND_COOLDOWN_MS
+  ) {
+    const waitSeconds = Math.ceil(
+      (RESEND_COOLDOWN_MS -
+        (Date.now() - verification.lastResentAt.getTime())) /
+        1000,
+    );
+
+    throw new Error(
+      `Please wait ${waitSeconds} seconds before requesting another OTP`,
+    );
+  }
+
+  if (verification.resendCount >= MAX_RESENDS) {
+    throw new Error(
+      "Maximum OTP resend limit reached. Please start the process again.",
+    );
+  }
+
+  if (!verification.signupData && !verification.userId) {
+    throw new Error("Invalid verification");
+  }
+
+  if (verification.userId && !verification.signupData) {
+    const user = await User.findById(verification.userId);
+
+    if (!user) {
+      throw new Error("Associated account not found");
+    }
+
+    assertUserCanLogin(user);
+  }
+
+  try {
+    await sendTwilioVerification(verification.destination);
+  } catch {
+    throw new Error(
+      "Could not resend OTP. Please try again later or contact support.",
+    );
+  }
+
+  verification.attempts = 0;
+  verification.resendCount += 1;
+  verification.lastResentAt = new Date();
+  verification.expiresAt = new Date(Date.now() + OTP_EXPIRY_MS);
+
   await verification.save();
 
-  const approved = await checkTwilioVerification(
-    verification.destination,
-    code,
-  );
+  return {
+    verificationRequired: true,
+    verificationId: verification._id.toString(),
+    phone: maskPhone(verification.destination),
+    expiresInSeconds: OTP_EXPIRY_SECONDS,
+    resendAfterSeconds: RESEND_COOLDOWN_MS / 1000,
+    message: "A new OTP has been sent to your phone number.",
+  };
+}
 
-  if (!approved) {
-    throw new Error("Invalid or expired OTP");
+// ---------------------------------------------------------------------------
+// PHONE NUMBER CHANGE — REQUEST OTP
+// ---------------------------------------------------------------------------
+
+export async function requestAddPhoneOTP(
+  userId: string,
+  input: AddPhoneInput,
+) {
+  const { User, VerificationCode } = getAuthModels();
+
+  if (!mongoose.Types.ObjectId.isValid(userId)) {
+    throw new Error("Invalid user ID");
   }
 
-  // Load user and re-validate eligibility
-  const user = await User.findById(verification.userId);
+  const phone = normalizePhone(input.phone);
+
+  const user = await User.findById(userId);
 
   if (!user) {
     throw new Error("User not found");
   }
 
-  if (user.status === "suspended" || user.status === "disabled") {
-    throw new Error("Account is suspended or disabled");
+  assertUserCanLogin(user);
+
+  const existingPhone = await User.findOne({
+    phone,
+    _id: { $ne: user._id },
+  }).lean();
+
+  if (existingPhone) {
+    throw new Error("This phone number is already registered");
   }
 
-  if (user.status !== "active" && user.status !== "pending") {
-    throw new Error("Account is not active. Please contact support.");
-  }
-
-  if (!user.phoneVerified) {
-    throw new Error("Phone number is not verified");
-  }
-
-  // Ensure default app exists (no duplicate). If user already has any apps
-  // but not TIZZYGO, TIZZYGO gets appended once.
-  const normalizedApps = ensureDefaultApp(user.apps);
-  const appsChanged =
-    normalizedApps.length !== serializeApps(user.apps).length ||
-    !serializeApps(user.apps).some((entry) => entry.app === DEFAULT_APP);
-
-  if (appsChanged) {
-    user.apps = normalizedApps;
-    await user.save();
-  }
-
-  // Consume the verification so it cannot be reused
-  verification.verifiedAt = new Date();
-  verification.consumedAt = new Date();
-  await verification.save();
-
-  const role = getUserRole(user.role);
-
-  const tokens = await createSessionForUser(user._id, role, metadata);
-
-  return {
-    message: "Login successful.",
-    accessToken: tokens.accessToken,
-    sessionToken: tokens.sessionToken,
-    user: {
-      id: user._id.toString(),
-      firstName: user.firstName,
-      lastName: user.lastName,
-      username: user.username,
-      connectAddress: user.connectAddress,
-      displayName: user.displayName,
-      profilePhoto: user.profilePhoto,
-      phone: user.phone,
-      phoneVerified: user.phoneVerified,
-      status: user.status,
-      connectVerified: user.connectVerified,
-      role,
-      apps: serializeApps(user.apps),
-    },
-  };
-}
-
-// ---------------------------------------------------------------------------
-// FORGOT PASSWORD – STEP 1: Request OTP
-// ---------------------------------------------------------------------------
-
-/**
- * FORGOT PASSWORD STEP 1
- * Look up account by username / connectAddress and send OTP to the
- * already-registered phone. Never accepts a new phone number.
- * `pending` accounts are allowed (they can log in too).
- * Does not reveal whether the account exists.
- */
-export async function requestForgotPasswordOTP(identifier: string) {
-  const { User, VerificationCode } = getAuthModels();
-
-  if (typeof identifier !== "string" || !identifier.trim()) {
-    throw new Error("Username or Connect address is required");
-  }
-
-  const login = identifier.trim().toLowerCase();
-
-  const user = await User.findOne({
-    $or: [{ username: login }, { connectAddress: login }],
-  });
-
-  // Uniform response to prevent account enumeration
-  const genericSuccess = {
-    verificationRequired: true,
-    verificationId: null as string | null,
-    phone: null as string | null,
-    expiresInSeconds: OTP_EXPIRY_SECONDS,
-    message:
-      "If an account with that identifier exists and is eligible, an OTP has been sent to the registered phone number.",
-  };
-
-  if (!user) {
-    return genericSuccess;
-  }
-
-  if (
-    user.status === "suspended" ||
-    user.status === "disabled" ||
-    !user.phoneVerified ||
-    !user.phone
-  ) {
-    return genericSuccess;
-  }
-
-  // Invalidate previous active password_reset records for this user
   await VerificationCode.updateMany(
     {
-      purpose: "password_reset",
+      purpose: "phone_verification",
+      destination: phone,
       userId: user._id,
       verifiedAt: { $exists: false },
       consumedAt: { $exists: false },
       expiresAt: { $gt: new Date() },
     },
     {
-      $set: { consumedAt: new Date() },
+      $set: {
+        consumedAt: new Date(),
+      },
     },
   );
 
   const verification = await VerificationCode.create({
     userId: user._id,
-    destination: user.phone,
-    purpose: "password_reset",
+    destination: phone,
+    purpose: "phone_verification",
     expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
     attempts: 0,
     resendCount: 0,
+    lastResentAt: new Date(),
   });
 
   try {
-    await sendTwilioVerification(user.phone);
+    await sendTwilioVerification(phone);
 
     return {
       verificationRequired: true,
       verificationId: verification._id.toString(),
-      phone: maskPhone(user.phone),
+      phone: maskPhone(phone),
       expiresInSeconds: OTP_EXPIRY_SECONDS,
-      message:
-        "If an account with that identifier exists and is eligible, an OTP has been sent to the registered phone number.",
+      resendAfterSeconds: RESEND_COOLDOWN_MS / 1000,
+      message: "OTP sent successfully. Verify to update your phone number.",
     };
   } catch (error) {
-    await VerificationCode.deleteOne({ _id: verification._id });
-    // Still return generic message; do not leak Twilio failures differently
-    return genericSuccess;
+    await VerificationCode.deleteOne({
+      _id: verification._id,
+    });
+
+    throw error;
   }
 }
 
 // ---------------------------------------------------------------------------
-// FORGOT PASSWORD – STEP 2: Verify OTP → issue reset authorization token
+// PHONE NUMBER CHANGE — VERIFY OTP
 // ---------------------------------------------------------------------------
 
-/**
- * FORGOT PASSWORD STEP 2
- * Verify the OTP. On success issue a short-lived single-use reset token.
- * Does NOT change the password and does NOT create a login session.
- */
-export async function verifyForgotPasswordOTP(
+export async function verifyAddPhoneOTP(
+  userId: string,
   verificationId: string,
   code: string,
 ) {
-  const { VerificationCode } = getAuthModels();
+  const { User, VerificationCode } = getAuthModels();
+
+  if (!mongoose.Types.ObjectId.isValid(userId)) {
+    throw new Error("Invalid user ID");
+  }
 
   if (!mongoose.Types.ObjectId.isValid(verificationId)) {
     throw new Error("Invalid or expired verification");
@@ -918,13 +1036,15 @@ export async function verifyForgotPasswordOTP(
 
   const verification = await VerificationCode.findOne({
     _id: verificationId,
-    purpose: "password_reset",
+    userId,
+    purpose: "phone_verification",
+    signupData: { $exists: false },
     verifiedAt: { $exists: false },
     consumedAt: { $exists: false },
     expiresAt: { $gt: new Date() },
   });
 
-  if (!verification || !verification.userId) {
+  if (!verification) {
     throw new Error("Invalid or expired verification");
   }
 
@@ -946,276 +1066,446 @@ export async function verifyForgotPasswordOTP(
     throw new Error("Invalid or expired OTP");
   }
 
-  // Issue short-lived single-use password-reset authorization token
-  const resetToken = generateResetToken();
-  const resetTokenHash = hashToken(resetToken);
-
-  verification.verifiedAt = new Date();
-  verification.resetTokenHash = resetTokenHash;
-  verification.resetTokenExpiresAt = new Date(
-    Date.now() + PASSWORD_RESET_TOKEN_EXPIRY_MS,
-  );
-  // Do NOT set consumedAt yet – the token itself is the consumable
-  await verification.save();
-
-  return {
-    message:
-      "OTP verified. Use the provided reset token to set a new password. The token expires in 15 minutes.",
-    resetToken,
-    expiresInSeconds: Math.floor(PASSWORD_RESET_TOKEN_EXPIRY_MS / 1000),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// FORGOT PASSWORD – STEP 3: Set new password
-// ---------------------------------------------------------------------------
-
-/**
- * FORGOT PASSWORD STEP 3
- * Validate the reset authorization token and set a new password.
- * Revokes all existing sessions. Does NOT auto-login the user.
- */
-export async function resetPassword(
-  resetToken: string,
-  newPassword: string,
-  confirmPassword: string,
-) {
-  const { User, UserCredentials, UserSession, VerificationCode } =
-    getAuthModels();
-
-  if (typeof resetToken !== "string" || !resetToken.trim()) {
-    throw new Error("Reset token is required");
-  }
-
-  if (typeof newPassword !== "string" || newPassword.length < 8) {
-    throw new Error("Password must be at least 8 characters");
-  }
-
-  if (newPassword !== confirmPassword) {
-    throw new Error("Passwords do not match");
-  }
-
-  const resetTokenHash = hashToken(resetToken.trim());
-
-  const verification = await VerificationCode.findOne({
-    purpose: "password_reset",
-    resetTokenHash,
-    resetTokenUsedAt: { $exists: false },
-    resetTokenExpiresAt: { $gt: new Date() },
-    verifiedAt: { $exists: true },
-  });
-
-  if (!verification || !verification.userId) {
-    throw new Error("Invalid or expired reset token");
-  }
-
-  // Atomic consume of the token
-  const updated = await VerificationCode.findOneAndUpdate(
+  // Claim the verification so it cannot be reused concurrently.
+  const claimedVerification = await VerificationCode.findOneAndUpdate(
     {
       _id: verification._id,
-      resetTokenUsedAt: { $exists: false },
+      userId,
+      purpose: "phone_verification",
+      verifiedAt: { $exists: false },
+      consumedAt: { $exists: false },
+      expiresAt: { $gt: new Date() },
     },
     {
       $set: {
-        resetTokenUsedAt: new Date(),
+        verifiedAt: new Date(),
         consumedAt: new Date(),
       },
     },
-    { new: true },
+    {
+      new: true,
+    },
   );
 
-  if (!updated) {
-    throw new Error("Invalid or expired reset token");
+  if (!claimedVerification) {
+    throw new Error("This OTP has already been used. Please request a new OTP.");
   }
 
-  const user = await User.findById(verification.userId);
+  const user = await User.findById(userId);
 
   if (!user) {
     throw new Error("User not found");
   }
 
-  if (
-    user.status === "suspended" ||
-    user.status === "disabled" ||
-    !user.phoneVerified
-  ) {
-    throw new Error("Account is not eligible for password reset");
+  assertUserCanLogin(user);
+
+  const existingPhone = await User.findOne({
+    phone: verification.destination,
+    _id: { $ne: user._id },
+  }).lean();
+
+  if (existingPhone) {
+    throw new Error("This phone number is already registered");
   }
 
-  const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
+  user.phone = verification.destination;
+  user.phoneVerified = true;
+  user.phoneVerifiedAt = new Date();
 
-  const credentials = await UserCredentials.findOne({ userId: user._id });
+  try {
+    await user.save();
+  } catch (error: unknown) {
+    if (isDuplicateKeyError(error)) {
+      throw new Error("This phone number is already registered");
+    }
 
-  if (!credentials) {
-    throw new Error("Account credentials not found");
+    throw error;
   }
 
-  credentials.passwordHash = passwordHash;
-  credentials.passwordChangedAt = new Date();
-  credentials.failedLoginAttempts = 0;
-  credentials.lockedUntil = undefined;
-  await credentials.save();
+  return {
+    message: "Phone number updated and verified successfully.",
+    user: serializeUser(user),
+  };
+}
 
-  // Revoke all existing active sessions for this user
-  await UserSession.updateMany(
-    {
-      userId: user._id,
-      revokedAt: { $exists: false },
-    },
-    {
-      $set: { revokedAt: new Date() },
-    },
+// ---------------------------------------------------------------------------
+// PROFILE MANAGEMENT
+// ---------------------------------------------------------------------------
+
+export async function updateUserProfile(
+  userId: string,
+  input: UpdateProfileInput,
+) {
+  const { User } = getAuthModels();
+
+  if (!mongoose.Types.ObjectId.isValid(userId)) {
+    throw new Error("Invalid user ID");
+  }
+
+  const user = await User.findById(userId);
+
+  if (!user) {
+    throw new Error("User not found");
+  }
+
+  assertUserCanLogin(user);
+
+  if (input.firstName !== undefined) {
+    const val = input.firstName.trim();
+
+    if (!val) {
+      throw new Error("First name cannot be empty");
+    }
+
+    if (val.length > 100) {
+      throw new Error("First name is too long");
+    }
+
+    user.firstName = val;
+  }
+
+  if (input.lastName !== undefined) {
+    const val = input.lastName.trim();
+
+    if (val.length > 100) {
+      throw new Error("Last name is too long");
+    }
+
+    user.lastName = val || undefined;
+  }
+
+  if (input.displayName !== undefined) {
+    const val = input.displayName.trim();
+
+    if (val.length > 200) {
+      throw new Error("Display name is too long");
+    }
+
+    user.displayName = val || undefined;
+  }
+
+  if (input.username !== undefined) {
+    const val = input.username.trim().toLowerCase();
+
+    if (!/^[a-z0-9_.]{3,50}$/.test(val)) {
+      throw new Error(
+        "Username can only contain lowercase letters, numbers, underscore and dot",
+      );
+    }
+
+    if (val !== user.username) {
+      const existing = await User.findOne({
+        username: val,
+        _id: { $ne: user._id },
+      }).lean();
+
+      if (existing) {
+        throw new Error("Username is already taken");
+      }
+
+      user.username = val;
+    }
+  }
+
+  if (input.connectAddress !== undefined) {
+    const val = input.connectAddress.trim().toLowerCase();
+
+    if (!val.endsWith("@quton.com")) {
+      throw new Error("Connect Address must end with @quton.com");
+    }
+
+    const prefix = val.replace("@quton.com", "");
+
+    if (!/^[a-z0-9_.]{3,50}$/.test(prefix)) {
+      throw new Error(
+        "Connect Address prefix can only contain lowercase letters, numbers, underscore and dot",
+      );
+    }
+
+    if (val !== user.connectAddress) {
+      const existing = await User.findOne({
+        connectAddress: val,
+        _id: { $ne: user._id },
+      }).lean();
+
+      if (existing) {
+        throw new Error("Connect Address is already taken");
+      }
+
+      user.connectAddress = val;
+    }
+  }
+
+  if (input.dateOfBirth !== undefined) {
+    const date = new Date(input.dateOfBirth);
+
+    if (Number.isNaN(date.getTime())) {
+      throw new Error("Invalid date of birth");
+    }
+
+    if (date > new Date()) {
+      throw new Error("Date of birth cannot be in the future");
+    }
+
+    user.dateOfBirth = date;
+  }
+
+  if (input.gender !== undefined) {
+    const allowed = [
+      "male",
+      "female",
+      "non_binary",
+      "prefer_not_to_say",
+      null,
+    ];
+
+    if (!allowed.includes(input.gender as string | null)) {
+      throw new Error("Invalid gender value");
+    }
+
+    user.gender = input.gender as typeof user.gender;
+  }
+
+  if (input.bio !== undefined) {
+    const val = input.bio.trim();
+
+    if (val.length > 500) {
+      throw new Error("Bio is too long");
+    }
+
+    user.bio = val;
+  }
+
+  if (input.recoveryConnect !== undefined) {
+    const val = input.recoveryConnect.trim().toLowerCase();
+
+    if (val && !val.endsWith("@quton.com")) {
+      throw new Error("Recovery Connect must end with @quton.com");
+    }
+
+    user.recoveryConnect = val || undefined;
+  }
+
+  if (input.preferences !== undefined) {
+    if (!user.preferences) {
+      user.preferences = {} as typeof user.preferences;
+    }
+
+    if (input.preferences.theme !== undefined) {
+      const allowed = ["system", "light", "dark"];
+
+      if (!allowed.includes(input.preferences.theme)) {
+        throw new Error("Invalid theme value");
+      }
+
+      user.preferences.theme =
+        input.preferences.theme as typeof user.preferences.theme;
+    }
+
+    if (input.preferences.color !== undefined) {
+      const val = input.preferences.color;
+
+      if (
+        val !== null &&
+        typeof val === "string" &&
+        val.length > 50
+      ) {
+        throw new Error("Color value is too long");
+      }
+
+      user.preferences.color = val ?? undefined;
+    }
+
+    if (input.preferences.language !== undefined) {
+      const val = input.preferences.language.trim().toLowerCase();
+
+      if (val.length > 10) {
+        throw new Error("Language value is too long");
+      }
+
+      user.preferences.language = val;
+    }
+  }
+
+  await user.save();
+
+  return {
+    message: "Profile updated successfully.",
+    user: serializeUser(user),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// PROFILE PHOTO
+// ---------------------------------------------------------------------------
+
+export async function confirmProfilePhotoUpload(
+  userId: string,
+  input: ConfirmProfilePhotoInput,
+) {
+  const { User } = getAuthModels();
+
+  if (!mongoose.Types.ObjectId.isValid(userId)) {
+    throw new Error("Invalid user ID");
+  }
+
+  if (typeof input.filePath !== "string" || !input.filePath.trim()) {
+    throw new Error("filePath is required");
+  }
+
+  const expectedPrefix = getProfilePhotoPrefix(userId);
+
+  if (!input.filePath.startsWith(expectedPrefix)) {
+    throw new Error("Profile photo path does not belong to this user");
+  }
+
+  const user = await User.findById(userId);
+
+  if (!user) {
+    throw new Error("User not found");
+  }
+
+  assertUserCanLogin(user);
+
+  const [exists] = await bucket.file(input.filePath).exists();
+
+  if (!exists) {
+    throw new Error("Uploaded file not found. Please upload again.");
+  }
+
+  const previousPhoto = user.profilePhoto;
+  const publicUrl = `https://storage.googleapis.com/${bucket.name}/${input.filePath}`;
+
+  user.profilePhoto = publicUrl;
+
+  await user.save();
+
+  if (previousPhoto && previousPhoto !== publicUrl) {
+    const previousPath = extractPathFromPublicUrl(previousPhoto);
+
+    if (previousPath && previousPath.startsWith(expectedPrefix)) {
+      await deleteFirebaseFile(previousPath);
+    }
+  }
+
+  return {
+    message: "Profile photo updated successfully.",
+    profilePhoto: publicUrl,
+    user: serializeUser(user),
+  };
+}
+
+export async function deleteUserProfilePhoto(userId: string) {
+  const { User } = getAuthModels();
+
+  if (!mongoose.Types.ObjectId.isValid(userId)) {
+    throw new Error("Invalid user ID");
+  }
+
+  const user = await User.findById(userId);
+
+  if (!user) {
+    throw new Error("User not found");
+  }
+
+  assertUserCanLogin(user);
+
+  const currentPhoto = user.profilePhoto;
+
+  user.profilePhoto = undefined;
+
+  await user.save();
+
+  if (currentPhoto) {
+    const path = extractPathFromPublicUrl(currentPhoto);
+    const expectedPrefix = getProfilePhotoPrefix(userId);
+
+    if (path && path.startsWith(expectedPrefix)) {
+      await deleteFirebaseFile(path);
+    }
+  }
+
+  return {
+    message: "Profile photo removed successfully.",
+    user: serializeUser(user),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// REMOVE TIZZYGO MEMBERSHIP / DELETE ACCOUNT
+// ---------------------------------------------------------------------------
+
+/**
+ * Removes TIZZYGO from the shared account.
+ *
+ * If TIZZYOS or another app is still connected, the shared User record
+ * and its profile are preserved.
+ *
+ * The entire user is deleted only when no app memberships remain.
+ */
+export async function deleteUserAndAssets(userId: string) {
+  const { User, UserSession } = getAuthModels();
+
+  if (!mongoose.Types.ObjectId.isValid(userId)) {
+    throw new Error("Invalid user ID");
+  }
+
+  const user = await User.findById(userId);
+
+  if (!user) {
+    throw new Error("User not found");
+  }
+
+  const remainingApps = serializeApps(user.apps).filter(
+    (entry) => entry.app !== APP,
   );
 
+  if (remainingApps.length > 0) {
+    // Preserve the shared account and other app memberships.
+    user.apps = remainingApps;
+    await user.save();
+
+    return {
+      success: true,
+      accountDeleted: false,
+      message:
+        "TIZZYGO has been removed. Your other app accounts remain active.",
+      apps: serializeApps(user.apps),
+    };
+  }
+
+  // No app memberships remain: delete the shared account.
+  const photo = user.profilePhoto;
+
+  await Promise.all([
+    UserSession.deleteMany({
+      userId: user._id,
+    }),
+    User.deleteOne({
+      _id: user._id,
+    }),
+  ]);
+
+  if (photo) {
+    const path = extractPathFromPublicUrl(photo);
+    const expectedPrefix = getProfilePhotoPrefix(userId);
+
+    if (path && path.startsWith(expectedPrefix)) {
+      await deleteFirebaseFile(path);
+    }
+  }
+
   return {
-    message:
-      "Password has been reset successfully. Please log in with your new password.",
+    success: true,
+    accountDeleted: true,
+    message: "User and associated assets deleted successfully.",
   };
 }
 
 // ---------------------------------------------------------------------------
-// RESEND OTP (common for signup, login, forgot-password)
+// APP ROLE MANAGEMENT — TIZZYGO ONLY
 // ---------------------------------------------------------------------------
 
-/**
- * Resend OTP for an existing verification record.
- * Purpose is taken from the stored record – never from the client.
- * `pending` accounts may also resend login OTPs.
- */
-export async function resendOTP(verificationId: string) {
-  const { User, VerificationCode } = getAuthModels();
-
-  if (!mongoose.Types.ObjectId.isValid(verificationId)) {
-    throw new Error("Invalid verification ID");
-  }
-
-  const verification = await VerificationCode.findById(verificationId);
-
-  if (!verification) {
-    throw new Error("Invalid or expired verification");
-  }
-
-  const supportedPurposes = [
-    "phone_verification",
-    "login_verification",
-    "password_reset",
-  ] as const;
-
-  if (
-    !supportedPurposes.includes(
-      verification.purpose as (typeof supportedPurposes)[number],
-    )
-  ) {
-    throw new Error("Resend is not supported for this verification type");
-  }
-
-  if (verification.verifiedAt || verification.consumedAt) {
-    throw new Error("This verification has already been used");
-  }
-
-  if (verification.expiresAt.getTime() <= Date.now()) {
-    throw new Error(
-      "Verification has expired. Please start the process again.",
-    );
-  }
-
-  // Cooldown
-  if (
-    verification.lastResentAt &&
-    Date.now() - verification.lastResentAt.getTime() < RESEND_COOLDOWN_MS
-  ) {
-    const waitSeconds = Math.ceil(
-      (RESEND_COOLDOWN_MS -
-        (Date.now() - verification.lastResentAt.getTime())) /
-        1000,
-    );
-    throw new Error(
-      `Please wait ${waitSeconds} seconds before requesting another OTP`,
-    );
-  }
-
-  // Maximum resends
-  if (verification.resendCount >= MAX_RESENDS) {
-    throw new Error(
-      "Maximum OTP resend limit reached. Please start the process again.",
-    );
-  }
-
-  // Additional eligibility checks depending on purpose
-  if (
-    verification.purpose === "login_verification" ||
-    verification.purpose === "password_reset"
-  ) {
-    if (!verification.userId) {
-      throw new Error("Invalid verification");
-    }
-
-    const user = await User.findById(verification.userId);
-
-    if (!user) {
-      throw new Error("Associated account not found");
-    }
-
-    if (
-      user.status === "suspended" ||
-      user.status === "disabled" ||
-      !user.phoneVerified
-    ) {
-      throw new Error("Account is not eligible");
-    }
-
-    // pending and active both can resend login OTP
-    if (
-      verification.purpose === "login_verification" &&
-      user.status !== "active" &&
-      user.status !== "pending"
-    ) {
-      throw new Error("Account is not active");
-    }
-  }
-
-  // For signup we also ensure the temporary data is still present
-  if (
-    verification.purpose === "phone_verification" &&
-    !verification.signupData
-  ) {
-    throw new Error("Invalid signup verification");
-  }
-
-  // Call Twilio first – only update our record on success
-  try {
-    await sendTwilioVerification(verification.destination);
-  } catch {
-    // Do not increment counters or extend expiry on Twilio failure
-    throw new Error(
-      "Could not resend OTP. Please try again later or contact support.",
-    );
-  }
-
-  // Extend application expiry and update counters
-  verification.resendCount += 1;
-  verification.lastResentAt = new Date();
-  verification.expiresAt = new Date(Date.now() + OTP_EXPIRY_MS);
-  // Do NOT reset attempts – that would allow unlimited guessing
-  await verification.save();
-
-  return {
-    verificationRequired: true,
-    verificationId: verification._id.toString(),
-    phone: maskPhone(verification.destination),
-    expiresInSeconds: OTP_EXPIRY_SECONDS,
-    message: "A new OTP has been sent to your registered phone number.",
-  };
-}
-
-// ---------------------------------------------------------------------------
-// EXISTING HELPERS (preserved)
-// ---------------------------------------------------------------------------
-
-/**
- * SET APP ROLES
- * Trusted backend/admin use only.
- */
 export async function setUserAppRoles(
   userId: string,
   app: AppName,
@@ -1225,6 +1515,10 @@ export async function setUserAppRoles(
 
   if (!mongoose.Types.ObjectId.isValid(userId)) {
     throw new Error("Invalid user ID");
+  }
+
+  if (app !== APP) {
+    throw new Error("App must be TIZZYGO");
   }
 
   if (!Array.isArray(roles)) {
@@ -1238,8 +1532,8 @@ export async function setUserAppRoles(
   }
 
   for (const role of uniqueRoles) {
-    if (!isValidAppRole(app, role)) {
-      throw new Error(`Role "${role}" is not valid for ${app}`);
+    if (role !== APP_ROLE) {
+      throw new Error(`Role "${role}" is not valid for TIZZYGO`);
     }
   }
 
@@ -1249,11 +1543,13 @@ export async function setUserAppRoles(
     throw new Error("User not found");
   }
 
-  const currentApps: SerializedApp[] = serializeApps(user.apps);
-  const existingIndex = currentApps.findIndex((entry) => entry.app === app);
+  const currentApps = serializeApps(user.apps);
+  const existingIndex = currentApps.findIndex(
+    (entry) => entry.app === APP,
+  );
 
   const updatedEntry: SerializedApp = {
-    app,
+    app: APP,
     roles: uniqueRoles,
   };
 
@@ -1264,6 +1560,7 @@ export async function setUserAppRoles(
   }
 
   user.apps = currentApps;
+
   await user.save();
 
   return {
@@ -1272,15 +1569,18 @@ export async function setUserAppRoles(
   };
 }
 
-/**
- * REMOVE AN APP ASSOCIATION
- * Trusted backend/admin use only.
- */
-export async function removeUserApp(userId: string, app: AppName) {
+export async function removeUserApp(
+  userId: string,
+  app: AppName,
+) {
   const { User } = getAuthModels();
 
   if (!mongoose.Types.ObjectId.isValid(userId)) {
     throw new Error("Invalid user ID");
+  }
+
+  if (app !== APP) {
+    throw new Error("App must be TIZZYGO");
   }
 
   const user = await User.findById(userId);
@@ -1289,7 +1589,9 @@ export async function removeUserApp(userId: string, app: AppName) {
     throw new Error("User not found");
   }
 
-  user.apps = serializeApps(user.apps).filter((entry) => entry.app !== app);
+  user.apps = serializeApps(user.apps).filter(
+    (entry) => entry.app !== APP,
+  );
 
   await user.save();
 
@@ -1299,10 +1601,14 @@ export async function removeUserApp(userId: string, app: AppName) {
   };
 }
 
-/**
- * LOGOUT
- */
-export async function logoutUser(userId: string, sessionTokenHash: string) {
+// ---------------------------------------------------------------------------
+// LOGOUT
+// ---------------------------------------------------------------------------
+
+export async function logoutUser(
+  userId: string,
+  sessionTokenHash: string,
+) {
   const { UserSession } = getAuthModels();
 
   if (!mongoose.Types.ObjectId.isValid(userId)) {
@@ -1312,7 +1618,10 @@ export async function logoutUser(userId: string, sessionTokenHash: string) {
   const session = await UserSession.findOne({
     userId,
     sessionTokenHash,
-    revokedAt: { $exists: false },
+    $or: [
+      { revokedAt: { $exists: false } },
+      { revokedAt: null },
+    ],
   });
 
   if (!session) {
@@ -1320,6 +1629,7 @@ export async function logoutUser(userId: string, sessionTokenHash: string) {
   }
 
   session.revokedAt = new Date();
+
   await session.save();
 
   return {
@@ -1328,9 +1638,10 @@ export async function logoutUser(userId: string, sessionTokenHash: string) {
   };
 }
 
-/**
- * GET CURRENT USER
- */
+// ---------------------------------------------------------------------------
+// CURRENT USER
+// ---------------------------------------------------------------------------
+
 export async function getCurrentUser(userId: string) {
   const { User } = getAuthModels();
 
@@ -1347,9 +1658,9 @@ export async function getCurrentUser(userId: string) {
         "connectAddress",
         "displayName",
         "profilePhoto",
-        "dateOfBirth", // ✅ NEW
-        "theme", // ✅ NEW
-        "color", // ✅ NEW
+        "dateOfBirth",
+        "gender",
+        "bio",
         "role",
         "status",
         "connectVerified",
@@ -1360,6 +1671,7 @@ export async function getCurrentUser(userId: string) {
         "recoveryConnect",
         "recoveryConnectVerified",
         "recoveryConnectVerifiedAt",
+        "preferences",
         "termsAccepted",
         "termsAcceptedAt",
         "apps",
@@ -1379,11 +1691,11 @@ export async function getCurrentUser(userId: string) {
     lastName: user.lastName,
     username: user.username,
     connectAddress: user.connectAddress,
-    displayName: user.displayName,
-    profilePhoto: user.profilePhoto,
-    dateOfBirth: user.dateOfBirth, // ✅ NEW
-    theme: user.theme, // ✅ NEW
-    color: user.color, // ✅ NEW
+    displayName: user.displayName ?? user.firstName,
+    profilePhoto: user.profilePhoto ?? null,
+    dateOfBirth: user.dateOfBirth,
+    gender: user.gender,
+    bio: user.bio,
     role: getUserRole(user.role),
     status: user.status,
     connectVerified: user.connectVerified,
@@ -1394,6 +1706,7 @@ export async function getCurrentUser(userId: string) {
     recoveryConnect: user.recoveryConnect,
     recoveryConnectVerified: user.recoveryConnectVerified,
     recoveryConnectVerifiedAt: user.recoveryConnectVerifiedAt,
+    preferences: user.preferences,
     termsAccepted: user.termsAccepted,
     termsAcceptedAt: user.termsAcceptedAt,
     apps: serializeApps(user.apps),
@@ -1402,10 +1715,10 @@ export async function getCurrentUser(userId: string) {
   };
 }
 
-/**
- * REFRESH ACCESS TOKEN
- * `pending` and `active` accounts can refresh.
- */
+// ---------------------------------------------------------------------------
+// REFRESH ACCESS TOKEN
+// ---------------------------------------------------------------------------
+
 export async function refreshAccessToken(sessionToken: string) {
   const { User, UserSession } = getAuthModels();
 
@@ -1413,12 +1726,15 @@ export async function refreshAccessToken(sessionToken: string) {
     throw new Error("Session token is required");
   }
 
-  const sessionTokenHash = hashSessionToken(sessionToken);
-
   const session = await UserSession.findOne({
-    sessionTokenHash,
-    revokedAt: { $exists: false },
-    expiresAt: { $gt: new Date() },
+    sessionTokenHash: hashSessionToken(sessionToken),
+    $or: [
+      { revokedAt: { $exists: false } },
+      { revokedAt: null },
+    ],
+    expiresAt: {
+      $gt: new Date(),
+    },
   });
 
   if (!session) {
@@ -1436,14 +1752,21 @@ export async function refreshAccessToken(sessionToken: string) {
     user.status === "disabled" ||
     !user.phoneVerified
   ) {
-    throw new Error("Account is suspended, disabled, or phone is unverified");
+    throw new Error(
+      "Account is suspended, disabled, or phone is unverified",
+    );
   }
 
-  const role = getUserRole(user.role);
-  const accessToken = generateAccessToken(user._id.toString(), role);
+  const accessToken = generateAccessToken(
+    user._id.toString(),
+    getUserRole(user.role),
+  );
 
   session.lastUsedAt = new Date();
+
   await session.save();
 
-  return { accessToken };
+  return {
+    accessToken,
+  };
 }

@@ -1,40 +1,43 @@
+// src/socket/tizzyos/cab/rideSocket.ts
+
 import { Server, Socket } from "socket.io";
 
-interface AuthenticateData {
+/**
+ * Canonical server-side socket identity.
+ *
+ * Established ONCE during `authenticate` after:
+ *   - JWT verification (via Quton Connect verifier)
+ *   - User lookup in Quton Connect MongoDB
+ *   - Account status / connectVerified / termsAccepted checks
+ *   - apps[].app === "TIZZYOS" && apps[].roles.includes("CAB") check
+ *
+ * Never populated from client-supplied identity.
+ */
+export interface SocketIdentity {
   userId: string;
-  userType: "customer" | "driver";
+  userType: "driver" | "customer";
+  isCabDriver: boolean;
+  authenticatedAt: number;
 }
 
-interface DriverLocationData {
-  latitude: number;
-  longitude: number;
-  heading?: number;
-  speed?: number;
-  accuracy?: number;
-  bearing?: number;
-  altitude?: number;
-  provider?: string;
-  batteryLevel?: number;
-  networkType?: string;
-  isMockLocation?: boolean;
-}
-
-interface DriverStatusData {
-  isOnline: boolean;
-  isAvailable: boolean;
-}
-
-interface CustomerLocationData {
-  latitude: number;
-  longitude: number;
-}
-
+/**
+ * Room naming convention (canonical, do NOT change):
+ *   driver-${userId}     (hyphen)
+ *   customer-${userId}   (hyphen)
+ */
 export class RideSocketService {
   private static instance: RideSocketService;
+
   private io: Server | null = null;
+
   private customerSockets: Map<string, string> = new Map();
   private driverSockets: Map<string, string> = new Map();
+
+  /** Kept for backward compatibility: socketId → userId */
   private socketRooms: Map<string, string> = new Map();
+
+  /** Authoritative per-socket identity. */
+  private identities: Map<string, SocketIdentity> = new Map();
 
   private constructor() {}
 
@@ -46,129 +49,80 @@ export class RideSocketService {
   }
 
   initialize(io: Server): void {
+    if (this.io === io) return;
     this.io = io;
-    this.setupSocketHandlers();
+    console.log("[RideSocketService] Socket.IO initialized");
   }
 
-  private setupSocketHandlers(): void {
-    if (!this.io) return;
+  // ------------------------------------------------------------------
+  // IDENTITY MANAGEMENT (called ONLY from handlers.ts after DB checks)
+  // ------------------------------------------------------------------
 
-    this.io.on("connection", (socket: Socket) => {
-      console.log(`Socket connected: ${socket.id}`);
+  setSocketIdentity(socket: Socket, identity: SocketIdentity): void {
+    // Remove any prior identity for this socket first.
+    this.removeSocketIdentity(socket.id);
 
-      socket.on("authenticate", (data: AuthenticateData) => {
-        this.handleAuthentication(socket, data);
-      });
+    this.identities.set(socket.id, identity);
+    this.socketRooms.set(socket.id, identity.userId);
 
-      socket.on("disconnect", () => {
-        this.handleDisconnect(socket);
-      });
+    if (identity.userType === "driver") {
+      this.driverSockets.set(identity.userId, socket.id);
+      socket.join(`driver-${identity.userId}`);
+    } else {
+      this.customerSockets.set(identity.userId, socket.id);
+      socket.join(`customer-${identity.userId}`);
+    }
 
-      socket.on("driver-location-update", (data: DriverLocationData) => {
-        this.handleDriverLocationUpdate(socket, data);
-      });
-
-      socket.on("driver-status-update", (data: DriverStatusData) => {
-        this.handleDriverStatusUpdate(socket, data);
-      });
-
-      socket.on("customer-location-update", (data: CustomerLocationData) => {
-        this.handleCustomerLocationUpdate(socket, data);
-      });
+    console.log("[RideSocketService] Identity set", {
+      socketId: socket.id,
+      userId: identity.userId,
+      userType: identity.userType,
+      isCabDriver: identity.isCabDriver,
     });
   }
 
-  private handleAuthentication(socket: Socket, data: AuthenticateData): void {
-    const { userId, userType } = data;
-
-    if (!userId || !userType) {
-      socket.emit("authentication-failed", {
-        message: "Invalid authentication data",
-      });
-      return;
-    }
-
-    if (userType === "customer") {
-      this.customerSockets.set(userId, socket.id);
-      socket.join(`customer-${userId}`);
-      socket.emit("authentication-success", { userId, userType });
-    } else if (userType === "driver") {
-      this.driverSockets.set(userId, socket.id);
-      socket.join(`driver-${userId}`);
-      socket.emit("authentication-success", { userId, userType });
-    } else {
-      socket.emit("authentication-failed", {
-        message: "Invalid user type",
-      });
-      return;
-    }
-
-    this.socketRooms.set(socket.id, userId);
-    console.log(`User ${userId} authenticated as ${userType}`);
+  getSocketIdentity(socketId: string): SocketIdentity | undefined {
+    return this.identities.get(socketId);
   }
 
-  private handleDisconnect(socket: Socket): void {
-    const userId = this.socketRooms.get(socket.id);
-    if (userId) {
-      // Remove from customer sockets
-      for (const [key, value] of this.customerSockets.entries()) {
-        if (value === socket.id) {
-          this.customerSockets.delete(key);
-          break;
+  private removeSocketIdentity(socketId: string): void {
+    const identity = this.identities.get(socketId);
+    if (identity) {
+      if (identity.userType === "driver") {
+        if (this.driverSockets.get(identity.userId) === socketId) {
+          this.driverSockets.delete(identity.userId);
+        }
+      } else {
+        if (this.customerSockets.get(identity.userId) === socketId) {
+          this.customerSockets.delete(identity.userId);
         }
       }
-      // Remove from driver sockets
-      for (const [key, value] of this.driverSockets.entries()) {
-        if (value === socket.id) {
-          this.driverSockets.delete(key);
-          break;
-        }
-      }
-      this.socketRooms.delete(socket.id);
-      console.log(`User ${userId} disconnected`);
+    }
+    this.identities.delete(socketId);
+    this.socketRooms.delete(socketId);
+  }
+
+  handleDisconnect(socket: Socket): void {
+    const identity = this.identities.get(socket.id);
+    this.removeSocketIdentity(socket.id);
+    if (identity) {
+      console.log("[RideSocketService] User disconnected", {
+        socketId: socket.id,
+        userId: identity.userId,
+      });
     }
   }
 
-  private handleDriverLocationUpdate(
-    socket: Socket,
-    data: DriverLocationData,
-  ): void {
-    const userId = this.socketRooms.get(socket.id);
-    if (userId) {
-      // Forward to all customers tracking this driver
-      // Implementation would depend on your business logic
-      console.log(`Driver ${userId} location update:`, data);
-    }
-  }
-
-  private handleDriverStatusUpdate(
-    socket: Socket,
-    data: DriverStatusData,
-  ): void {
-    const userId = this.socketRooms.get(socket.id);
-    if (userId) {
-      console.log(`Driver ${userId} status update:`, data);
-    }
-  }
-
-  private handleCustomerLocationUpdate(
-    socket: Socket,
-    data: CustomerLocationData,
-  ): void {
-    const userId = this.socketRooms.get(socket.id);
-    if (userId) {
-      console.log(`Customer ${userId} location update:`, data);
-    }
-  }
+  // ------------------------------------------------------------------
+  // EMIT HELPERS (unchanged behaviour)
+  // ------------------------------------------------------------------
 
   emitToCustomer(customerId: string, event: string, data: any): boolean {
     if (!this.io) return false;
     const socketId = this.customerSockets.get(customerId);
-    if (socketId) {
-      this.io.to(socketId).emit(event, data);
-      return true;
-    }
-    return false;
+    if (!socketId) return false;
+    this.io.to(socketId).emit(event, data);
+    return true;
   }
 
   emitToDriver(
@@ -179,11 +133,9 @@ export class RideSocketService {
   ): boolean {
     if (!this.io) return false;
     const targetSocketId = socketId || this.driverSockets.get(driverId);
-    if (targetSocketId) {
-      this.io.to(targetSocketId).emit(event, data);
-      return true;
-    }
-    return false;
+    if (!targetSocketId) return false;
+    this.io.to(targetSocketId).emit(event, data);
+    return true;
   }
 
   emitLiveLocation(
@@ -235,7 +187,7 @@ export class RideSocketService {
   }
 
   getTotalConnections(): number {
-    return this.socketRooms.size;
+    return this.identities.size;
   }
 
   disconnectUser(userId: string): void {
@@ -250,5 +202,6 @@ export class RideSocketService {
     this.customerSockets.clear();
     this.driverSockets.clear();
     this.socketRooms.clear();
+    this.identities.clear();
   }
 }

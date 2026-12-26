@@ -30,7 +30,6 @@ import createProductsRoutes from "../routes/tizzyos/seller/AddProducts/ProductRo
 import category from "../routes/tizzyos/category";
 import uploadRoutes from "../routes/tizzyos/seller/AddProducts/uploadRoutes";
 import deleteProduct from "../routes/tizzyos/Products/ProductRoutes";
-import themesRoutes from "../routes/tizzyos/theme/theme";
 import ordersRoutes from "../routes/tizzyos/shipping/orders/orderRoutes";
 import shipregisterRoutes from "../routes/tizzyos/shipping/fws/fwsRegisterRoutes";
 import onlineRoutes from "../routes/tizzyos/shipping/fws/fwsRiderOnlineRoutes";
@@ -121,7 +120,6 @@ app.use("/api/v0/seller/forms/categories", createProductsRoutes);
 app.use("/api/v0/categories", category);
 app.use("/api/v0/upload", uploadRoutes);
 app.use("/api/v0/delete", deleteProduct);
-app.use("/api/v0/user", themesRoutes);
 app.use("/api/v0/seller/orders", ordersRoutes);
 app.use("/api/v0/shipping", shipregisterRoutes);
 app.use("/api/v0/shipper", onlineRoutes);

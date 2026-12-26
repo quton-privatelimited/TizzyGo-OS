@@ -2,187 +2,139 @@ import crypto from "crypto";
 import type { Request, Response } from "express";
 
 import {
-  createUser,
-  verifyPhoneSignup,
-  loginUser,
-  verifyLoginOTP,
-  requestForgotPasswordOTP,
-  verifyForgotPasswordOTP,
-  resetPassword,
+  sendPhoneOtp,
+  verifyPhoneOtp,
   resendOTP,
   logoutUser,
   getCurrentUser,
   refreshAccessToken,
   setUserAppRoles,
   removeUserApp,
+  requestAddPhoneOTP,
+  verifyAddPhoneOTP,
+  updateUserProfile,
+  confirmProfilePhotoUpload,
+  deleteUserProfilePhoto,
 } from "../../../services/tizzygo/auth/userService";
 
 import type { AuthenticatedRequest } from "../../../middleware/authMiddleware";
-import type { AppName, AppRole } from "../../../models/auth/User";
 
-const APP_NAMES: readonly AppName[] = ["TIZZYGO", "TIZZYOS"];
+// TIZZYGO only.
+const APP_NAME = "TIZZYGO" as const;
+const APP_ROLE = "USER" as const;
 
-function isAppName(value: unknown): value is AppName {
+type JsonRecord = Record<string, unknown>;
+
+function isRecord(value: unknown): value is JsonRecord {
   return (
-    typeof value === "string" &&
-    APP_NAMES.includes(value as AppName)
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
   );
 }
 
-/**
- * SIGNUP — STEP 1
- * Save temporary signup details and send SMS OTP.
- * No access or session token is issued at this step.
- */
-export async function signup(req: Request, res: Response) {
+function fail(
+  res: Response,
+  status: number,
+  error: unknown,
+  fallback: string,
+) {
+  return res.status(status).json({
+    success: false,
+    message: error instanceof Error ? error.message : fallback,
+  });
+}
+
+function unauthorized(res: Response) {
+  return res.status(401).json({
+    success: false,
+    message: "Authentication required",
+  });
+}
+
+function invalidBody(res: Response) {
+  return res.status(400).json({
+    success: false,
+    message: "Invalid request body",
+  });
+}
+
+function validateTargetUserId(
+  res: Response,
+  userId: unknown,
+): userId is string {
+  if (typeof userId !== "string" || !userId.trim()) {
+    res.status(400).json({
+      success: false,
+      message: "Target user ID is required",
+    });
+
+    return false;
+  }
+
+  return true;
+}
+
+function validateApp(
+  res: Response,
+  app: unknown,
+): boolean {
+  if (app !== undefined && app !== APP_NAME) {
+    res.status(400).json({
+      success: false,
+      message: "App must be TIZZYGO",
+    });
+
+    return false;
+  }
+
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// SEND OTP — STEP 1
+// Signup and login use the same OTP flow.
+// Body: { phone, app?: "TIZZYGO", deviceName? }
+// ---------------------------------------------------------------------------
+
+export async function sendOtpHandler(
+  req: Request,
+  res: Response,
+) {
   try {
-    const {
-      firstName,
-      lastName,
-      username,
-      password,
-      confirmPassword,
+    if (!isRecord(req.body)) {
+      return invalidBody(res);
+    }
+
+    const { phone, app, deviceName } = req.body;
+
+    if (typeof phone !== "string" || !phone.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Phone number is required",
+      });
+    }
+
+    if (!validateApp(res, app)) {
+      return;
+    }
+
+    if (
+      deviceName !== undefined &&
+      typeof deviceName !== "string"
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "deviceName must be a string",
+      });
+    }
+
+    const result = await sendPhoneOtp({
       phone,
-      termsAccepted,
-      deviceName,
-    } = req.body ?? {};
-
-    const result = await createUser({
-      firstName,
-      lastName,
-      username,
-      password,
-      confirmPassword,
-      phone,
-      termsAccepted,
       deviceName:
-        typeof deviceName === "string" ? deviceName : undefined,
-      ipAddress: req.ip,
-      userAgent: req.get("user-agent"),
-    });
-
-    return res.status(201).json({
-      success: true,
-      ...result,
-    });
-  } catch (error) {
-    console.error("Signup error:", error);
-
-    return res.status(400).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to start signup",
-    });
-  }
-}
-
-/**
- * VERIFY PHONE — STEP 2
- * Verify Twilio SMS OTP, create the permanent account,
- * and issue tokens.
- */
-export async function verifyPhone(req: Request, res: Response) {
-  try {
-    const { verificationId, code } = req.body ?? {};
-
-    if (
-      typeof verificationId !== "string" ||
-      typeof code !== "string"
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Verification ID and 6-digit OTP are required",
-      });
-    }
-
-    const result = await verifyPhoneSignup(verificationId, code);
-
-    return res.status(200).json({
-      success: true,
-      ...result,
-    });
-  } catch (error) {
-    console.error("Phone verification error:", error);
-
-    return res.status(400).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to verify phone number",
-    });
-  }
-}
-
-/**
- * LOGIN — STEP 1
- * Validate username/connectAddress + password.
- * On success send login OTP (no tokens yet).
- */
-export async function login(req: Request, res: Response) {
-  try {
-    const { login: loginValue, password, deviceName } = req.body ?? {};
-
-    if (
-      typeof loginValue !== "string" ||
-      typeof password !== "string" ||
-      !loginValue.trim() ||
-      !password
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Login and password are required",
-      });
-    }
-
-    const result = await loginUser({
-      login: loginValue,
-      password,
-      deviceName:
-        typeof deviceName === "string" ? deviceName : undefined,
-      ipAddress: req.ip,
-      userAgent: req.get("user-agent"),
-    });
-
-    // Step 1 always returns verificationRequired: true on success
-    return res.status(200).json({
-      success: true,
-      ...result,
-    });
-  } catch (error) {
-    console.error("Login error:", error);
-
-    return res.status(401).json({
-      success: false,
-      message:
-        error instanceof Error ? error.message : "Unable to login",
-    });
-  }
-}
-
-/**
- * LOGIN — STEP 2
- * Verify the login OTP and issue access + session tokens.
- */
-export async function verifyLogin(req: Request, res: Response) {
-  try {
-    const { verificationId, code, deviceName } = req.body ?? {};
-
-    if (
-      typeof verificationId !== "string" ||
-      typeof code !== "string"
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Verification ID and 6-digit OTP are required",
-      });
-    }
-
-    const result = await verifyLoginOTP(verificationId, code, {
-      deviceName:
-        typeof deviceName === "string" ? deviceName : undefined,
+        typeof deviceName === "string"
+          ? deviceName.trim().slice(0, 200)
+          : undefined,
       ipAddress: req.ip,
       userAgent: req.get("user-agent"),
     });
@@ -192,71 +144,30 @@ export async function verifyLogin(req: Request, res: Response) {
       ...result,
     });
   } catch (error) {
-    console.error("Login OTP verification error:", error);
-
-    return res.status(401).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to verify login OTP",
-    });
+    console.error("Send OTP error:", error);
+    return fail(res, 400, error, "Unable to send OTP");
   }
 }
 
-/**
- * FORGOT PASSWORD — STEP 1
- * Request OTP for password reset using username or connectAddress.
- */
-export async function forgotPassword(req: Request, res: Response) {
+// ---------------------------------------------------------------------------
+// VERIFY OTP — STEP 2
+// Body: { verificationId, code }
+// ---------------------------------------------------------------------------
+
+export async function verifyOtpHandler(
+  req: Request,
+  res: Response,
+) {
   try {
-    const { identifier, login: loginValue } = req.body ?? {};
-
-    // Accept either "identifier" or "login" for convenience
-    const value =
-      typeof identifier === "string"
-        ? identifier
-        : typeof loginValue === "string"
-          ? loginValue
-          : "";
-
-    if (!value.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Username or Connect address is required",
-      });
+    if (!isRecord(req.body)) {
+      return invalidBody(res);
     }
 
-    const result = await requestForgotPasswordOTP(value);
-
-    return res.status(200).json({
-      success: true,
-      ...result,
-    });
-  } catch (error) {
-    console.error("Forgot password error:", error);
-
-    // Still return a generic success-style message where possible
-    return res.status(400).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to process password reset request",
-    });
-  }
-}
-
-/**
- * FORGOT PASSWORD — STEP 2
- * Verify the OTP and receive a short-lived reset authorization token.
- */
-export async function verifyForgotPassword(req: Request, res: Response) {
-  try {
-    const { verificationId, code } = req.body ?? {};
+    const { verificationId, code } = req.body;
 
     if (
       typeof verificationId !== "string" ||
+      !verificationId.trim() ||
       typeof code !== "string"
     ) {
       return res.status(400).json({
@@ -265,49 +176,16 @@ export async function verifyForgotPassword(req: Request, res: Response) {
       });
     }
 
-    const result = await verifyForgotPasswordOTP(verificationId, code);
-
-    return res.status(200).json({
-      success: true,
-      ...result,
-    });
-  } catch (error) {
-    console.error("Forgot password OTP verification error:", error);
-
-    return res.status(400).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to verify OTP",
-    });
-  }
-}
-
-/**
- * FORGOT PASSWORD — STEP 3
- * Submit the reset token together with the new password.
- */
-export async function resetPasswordHandler(req: Request, res: Response) {
-  try {
-    const { resetToken, newPassword, confirmPassword } = req.body ?? {};
-
-    if (
-      typeof resetToken !== "string" ||
-      typeof newPassword !== "string" ||
-      typeof confirmPassword !== "string"
-    ) {
+    if (!/^\d{6}$/.test(code)) {
       return res.status(400).json({
         success: false,
-        message:
-          "Reset token, new password and confirm password are required",
+        message: "Enter the 6-digit OTP",
       });
     }
 
-    const result = await resetPassword(
-      resetToken,
-      newPassword,
-      confirmPassword,
+    const result = await verifyPhoneOtp(
+      verificationId.trim(),
+      code,
     );
 
     return res.status(200).json({
@@ -315,36 +193,38 @@ export async function resetPasswordHandler(req: Request, res: Response) {
       ...result,
     });
   } catch (error) {
-    console.error("Reset password error:", error);
-
-    return res.status(400).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to reset password",
-    });
+    console.error("Verify OTP error:", error);
+    return fail(res, 400, error, "Unable to verify OTP");
   }
 }
 
-/**
- * RESEND OTP
- * Works for signup (phone_verification), login (login_verification)
- * and forgot-password (password_reset).
- * Purpose is taken from the stored verification record.
- */
-export async function resendOtpHandler(req: Request, res: Response) {
-  try {
-    const { verificationId } = req.body ?? {};
+// ---------------------------------------------------------------------------
+// RESEND OTP
+// Body: { verificationId }
+// ---------------------------------------------------------------------------
 
-    if (typeof verificationId !== "string" || !verificationId.trim()) {
+export async function resendOtpHandler(
+  req: Request,
+  res: Response,
+) {
+  try {
+    if (!isRecord(req.body)) {
+      return invalidBody(res);
+    }
+
+    const { verificationId } = req.body;
+
+    if (
+      typeof verificationId !== "string" ||
+      !verificationId.trim()
+    ) {
       return res.status(400).json({
         success: false,
         message: "Verification ID is required",
       });
     }
 
-    const result = await resendOTP(verificationId);
+    const result = await resendOTP(verificationId.trim());
 
     return res.status(200).json({
       success: true,
@@ -352,32 +232,285 @@ export async function resendOtpHandler(req: Request, res: Response) {
     });
   } catch (error) {
     console.error("Resend OTP error:", error);
-
-    return res.status(400).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to resend OTP",
-    });
+    return fail(res, 400, error, "Unable to resend OTP");
   }
 }
 
-/**
- * GET CURRENT USER
- * Requires authMiddleware.
- * The service response includes optional apps and their roles.
- */
+// ---------------------------------------------------------------------------
+// PHONE NUMBER CHANGE — REQUEST OTP
+// Protected route.
+// Body: { phone }
+// ---------------------------------------------------------------------------
+
+export async function requestAddPhoneHandler(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    if (!req.userId) {
+      return unauthorized(res);
+    }
+
+    if (!isRecord(req.body)) {
+      return invalidBody(res);
+    }
+
+    const { phone } = req.body;
+
+    if (typeof phone !== "string" || !phone.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: "Phone number is required",
+      });
+    }
+
+    const result = await requestAddPhoneOTP(
+      req.userId,
+      { phone },
+    );
+
+    return res.status(200).json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    console.error("Request add phone error:", error);
+    return fail(
+      res,
+      400,
+      error,
+      "Unable to send phone verification OTP",
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PHONE NUMBER CHANGE — VERIFY OTP
+// Protected route.
+// Body: { verificationId, code }
+// ---------------------------------------------------------------------------
+
+export async function verifyAddPhoneHandler(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    if (!req.userId) {
+      return unauthorized(res);
+    }
+
+    if (!isRecord(req.body)) {
+      return invalidBody(res);
+    }
+
+    const { verificationId, code } = req.body;
+
+    if (
+      typeof verificationId !== "string" ||
+      !verificationId.trim() ||
+      typeof code !== "string"
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Verification ID and 6-digit OTP are required",
+      });
+    }
+
+    if (!/^\d{6}$/.test(code)) {
+      return res.status(400).json({
+        success: false,
+        message: "Enter the 6-digit OTP",
+      });
+    }
+
+    const result = await verifyAddPhoneOTP(
+      req.userId,
+      verificationId.trim(),
+      code,
+    );
+
+    return res.status(200).json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    console.error("Verify add phone error:", error);
+    return fail(
+      res,
+      400,
+      error,
+      "Unable to verify phone number",
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PROFILE UPDATE
+// Protected route.
+// ---------------------------------------------------------------------------
+
+export async function updateProfileHandler(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    if (!req.userId) {
+      return unauthorized(res);
+    }
+
+    if (!isRecord(req.body)) {
+      return invalidBody(res);
+    }
+
+    const {
+      firstName,
+      lastName,
+      displayName,
+      username,
+      connectAddress,
+      dateOfBirth,
+      gender,
+      bio,
+      recoveryConnect,
+      preferences,
+    } = req.body;
+
+    if (
+      preferences !== undefined &&
+      !isRecord(preferences)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "preferences must be an object",
+      });
+    }
+
+    const result = await updateUserProfile(
+      req.userId,
+      {
+        firstName: firstName as string | undefined,
+        lastName: lastName as string | undefined,
+        displayName: displayName as string | undefined,
+        username: username as string | undefined,
+        connectAddress: connectAddress as string | undefined,
+        dateOfBirth: dateOfBirth as string | Date | undefined,
+        gender: gender as string | null | undefined,
+        bio: bio as string | undefined,
+        recoveryConnect: recoveryConnect as string | undefined,
+        preferences: preferences as
+          | {
+              theme?: string;
+              color?: string | null;
+              language?: string;
+            }
+          | undefined,
+      },
+    );
+
+    return res.status(200).json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    console.error("Update profile error:", error);
+    return fail(res, 400, error, "Unable to update profile");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PROFILE PHOTO — CONFIRM UPLOAD
+// Protected route.
+// Body: { filePath }
+// ---------------------------------------------------------------------------
+
+export async function confirmProfilePhotoHandler(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    if (!req.userId) {
+      return unauthorized(res);
+    }
+
+    if (!isRecord(req.body)) {
+      return invalidBody(res);
+    }
+
+    const { filePath } = req.body;
+
+    if (
+      typeof filePath !== "string" ||
+      !filePath.trim()
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "filePath is required",
+      });
+    }
+
+    const result = await confirmProfilePhotoUpload(
+      req.userId,
+      { filePath: filePath.trim() },
+    );
+
+    return res.status(200).json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    console.error("Confirm profile photo error:", error);
+    return fail(
+      res,
+      400,
+      error,
+      "Unable to confirm profile photo",
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// PROFILE PHOTO — DELETE
+// Protected route.
+// ---------------------------------------------------------------------------
+
+export async function deleteProfilePhotoHandler(
+  req: AuthenticatedRequest,
+  res: Response,
+) {
+  try {
+    if (!req.userId) {
+      return unauthorized(res);
+    }
+
+    const result = await deleteUserProfilePhoto(req.userId);
+
+    return res.status(200).json({
+      success: true,
+      ...result,
+    });
+  } catch (error) {
+    console.error("Delete profile photo error:", error);
+    return fail(
+      res,
+      400,
+      error,
+      "Unable to delete profile photo",
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// GET CURRENT USER
+// Protected route.
+// ---------------------------------------------------------------------------
+
 export async function me(
   req: AuthenticatedRequest,
   res: Response,
 ) {
   try {
     if (!req.userId) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required",
-      });
+      return unauthorized(res);
     }
 
     const user = await getCurrentUser(req.userId);
@@ -388,20 +521,19 @@ export async function me(
     });
   } catch (error) {
     console.error("Get current user error:", error);
-
-    return res.status(404).json({
-      success: false,
-      message:
-        error instanceof Error ? error.message : "User not found",
-    });
+    return fail(res, 404, error, "User not found");
   }
 }
 
-/**
- * REFRESH ACCESS TOKEN
- * Requires a valid x-session-token header.
- */
-export async function refresh(req: Request, res: Response) {
+// ---------------------------------------------------------------------------
+// REFRESH ACCESS TOKEN
+// Header: x-session-token
+// ---------------------------------------------------------------------------
+
+export async function refresh(
+  req: Request,
+  res: Response,
+) {
   try {
     const sessionToken = req.headers["x-session-token"];
 
@@ -415,7 +547,9 @@ export async function refresh(req: Request, res: Response) {
       });
     }
 
-    const result = await refreshAccessToken(sessionToken);
+    const result = await refreshAccessToken(
+      sessionToken.trim(),
+    );
 
     return res.status(200).json({
       success: true,
@@ -424,190 +558,177 @@ export async function refresh(req: Request, res: Response) {
     });
   } catch (error) {
     console.error("Refresh token error:", error);
-
-    return res.status(401).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to refresh access token",
-    });
+    return fail(
+      res,
+      401,
+      error,
+      "Unable to refresh access token",
+    );
   }
 }
 
-/**
- * LOGOUT
- * Requires authMiddleware and the matching session token.
- *
- * If the session token is already missing (e.g. user already
- * logged out or session expired), return success instead of 400.
- * This matches the frontend behaviour where `x-session-token` is
- * optional on logout.
- */
+// ---------------------------------------------------------------------------
+// LOGOUT — CURRENT DEVICE SESSION ONLY
+// Header: x-session-token
+// ---------------------------------------------------------------------------
+
 export async function logout(
   req: AuthenticatedRequest,
   res: Response,
 ) {
   try {
     if (!req.userId) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required",
-      });
+      return unauthorized(res);
     }
 
     const sessionToken = req.headers["x-session-token"];
 
-    // Already logged out — no session to revoke.
     if (
       typeof sessionToken !== "string" ||
       !sessionToken.trim()
     ) {
-      return res.status(200).json({
-        success: true,
-        message: "Already logged out",
+      return res.status(401).json({
+        success: false,
+        message: "Session token is required",
       });
     }
 
     const sessionTokenHash = crypto
       .createHash("sha256")
-      .update(sessionToken)
+      .update(sessionToken.trim())
       .digest("hex");
 
-    const result = await logoutUser(req.userId, sessionTokenHash);
+    const result = await logoutUser(
+      req.userId,
+      sessionTokenHash,
+    );
 
-    return res.status(200).json(result);
+    return res.status(200).json({
+      ...result,
+      success: true,
+    });
   } catch (error) {
     console.error("Logout error:", error);
-
-    return res.status(400).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to logout",
-    });
+    return fail(res, 400, error, "Unable to logout");
   }
 }
 
-/**
- * SET APP ROLES
- *
- * IMPORTANT:
- * Protect this endpoint with authentication AND admin authorization.
- * Never expose it as a public route.
- */
+// ---------------------------------------------------------------------------
+// ADMIN: SET TIZZYGO ROLE
+// Body: { userId, app?: "TIZZYGO", roles?: ["USER"] }
+//
+// IMPORTANT:
+// This handler must be protected by your admin authorization middleware
+// in the router. Authentication alone is not admin authorization.
+// ---------------------------------------------------------------------------
+
 export async function updateUserAppRoles(
   req: AuthenticatedRequest,
   res: Response,
 ) {
   try {
     if (!req.userId) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required",
-      });
+      return unauthorized(res);
     }
 
-    const { userId, app, roles } = req.body ?? {};
-
-    if (typeof userId !== "string" || !userId.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Target user ID is required",
-      });
+    if (!isRecord(req.body)) {
+      return invalidBody(res);
     }
 
-    if (!isAppName(app)) {
-      return res.status(400).json({
-        success: false,
-        message: "App must be TIZZYGO or TIZZYOS",
-      });
+    const { userId, app, roles } = req.body;
+
+    if (!validateTargetUserId(res, userId)) {
+      return;
+    }
+
+    if (!validateApp(res, app)) {
+      return;
     }
 
     if (
-      !Array.isArray(roles) ||
-      !roles.every((role: unknown) => typeof role === "string")
+      roles !== undefined &&
+      (
+        !Array.isArray(roles) ||
+        !roles.every((role: unknown) => role === APP_ROLE)
+      )
     ) {
       return res.status(400).json({
         success: false,
-        message: "Roles must be an array of strings",
+        message: 'Roles must be ["USER"]',
       });
     }
 
     const result = await setUserAppRoles(
       userId,
-      app,
-      roles as AppRole[],
+      APP_NAME,
+      [APP_ROLE],
     );
 
     return res.status(200).json({
       success: true,
-      message: "App roles updated successfully",
+      message: "TIZZYGO app role updated successfully",
       ...result,
     });
   } catch (error) {
     console.error("Update app roles error:", error);
-
-    return res.status(400).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to update app roles",
-    });
+    return fail(
+      res,
+      400,
+      error,
+      "Unable to update app roles",
+    );
   }
 }
 
-/**
- * REMOVE APP ASSOCIATION
- *
- * Protect this endpoint with admin authorization too.
- */
+// ---------------------------------------------------------------------------
+// ADMIN: REMOVE TIZZYGO ASSOCIATION
+// Body: { userId, app?: "TIZZYGO" }
+//
+// This removes only TIZZYGO membership.
+// It must be protected by admin authorization middleware.
+// It does not delete the shared account if other app memberships remain.
+// ---------------------------------------------------------------------------
+
 export async function deleteUserApp(
   req: AuthenticatedRequest,
   res: Response,
 ) {
   try {
     if (!req.userId) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required",
-      });
+      return unauthorized(res);
     }
 
-    const { userId, app } = req.body ?? {};
-
-    if (typeof userId !== "string" || !userId.trim()) {
-      return res.status(400).json({
-        success: false,
-        message: "Target user ID is required",
-      });
+    if (!isRecord(req.body)) {
+      return invalidBody(res);
     }
 
-    if (!isAppName(app)) {
-      return res.status(400).json({
-        success: false,
-        message: "App must be TIZZYGO or TIZZYOS",
-      });
+    const { userId, app } = req.body;
+
+    if (!validateTargetUserId(res, userId)) {
+      return;
     }
 
-    const result = await removeUserApp(userId, app);
+    if (!validateApp(res, app)) {
+      return;
+    }
+
+    const result = await removeUserApp(
+      userId,
+      APP_NAME,
+    );
 
     return res.status(200).json({
       success: true,
-      message: "App association removed successfully",
+      message: "TIZZYGO app association removed successfully",
       ...result,
     });
   } catch (error) {
     console.error("Remove app association error:", error);
-
-    return res.status(400).json({
-      success: false,
-      message:
-        error instanceof Error
-          ? error.message
-          : "Unable to remove app association",
-    });
+    return fail(
+      res,
+      400,
+      error,
+      "Unable to remove app association",
+    );
   }
 }
